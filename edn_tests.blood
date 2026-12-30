@@ -1,0 +1,315 @@
+/// Comprehensive Clojure EDN test suite porting key cases from `naomijub/edn-rs`
+/// and testing 100% of the official `edn-format/edn` specification + JSON bridge.
+namespace sexpr_edn
+
+test "edn: primitives, numbers, BigInt (N), BigDecimal (M), and invalid numbers" {
+    assert parse_edn("nil")? == .Nil
+    assert parse_edn("true")? == .Bool(true)
+    assert parse_edn("false")? == .Bool(false)
+    assert parse_edn("0")? == .Int(0i64)
+    assert parse_edn("-0")? == .Int(0i64)
+    assert parse_edn("+42")? == .Int(42i64)
+    assert parse_edn("-435143")? == .Int(-435143i64)
+    assert parse_edn("9223372036854775807")? == .Int(std.i64.MAX)
+    assert parse_edn("-9223372036854775808")? == .Int(std.i64.MIN)
+
+    // BigInt `N`
+    assert parse_edn("0N")? == .BigInt("0")
+    assert parse_edn("-0N")? == .BigInt("0")
+    assert parse_edn("+123N")? == .BigInt("123")
+    assert parse_edn("-999999999999999999999999999999N")? == .BigInt("-999999999999999999999999999999")
+    assert to_edn_string(.BigInt("123")) == "123N"
+
+    // Floats & exponents (edn-rs parity)
+    assert parse_edn("1.5")? == .Float(1.5)
+    assert parse_edn("-43.5143")? == .Float(-43.5143)
+    assert parse_edn("1e-3")? == .Float(0.001)
+    assert parse_edn("5.01122771367421E15")? == .Float(5011227713674210.0)
+    assert parse_edn("5.01122771367421E+12")? == .Float(5011227713674.21)
+    assert parse_edn("5.01122771367421e-12")? == .Float(5.01122771367421e-12)
+
+    // BigDecimal `M`
+    assert parse_edn("1.23M")? == .BigDecimal("1.23")
+    assert parse_edn("42M")? == .BigDecimal("42")
+    assert parse_edn("-0.5e2M")? == .BigDecimal("-0.5e2")
+    assert to_edn_string(.BigDecimal("1.23")) == "1.23M"
+
+    // Invalid EDN numbers per spec
+    let bad_nums: [str; 8] = ["01", "-00", ".5", "1.", "1e", "42invalid123", "1.2N", "9223372036854775808"]
+    for s in bad_nums {
+        let failed: bool = try { let _ = parse_edn(s)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+}
+
+test "edn: strings, escapes, Unicode surrogate pairs, and chars (edn-rs parity)" {
+    assert parse_edn("\"hello world, from      Blood\"")? == .String("hello world, from      Blood")
+    assert parse_edn("\";;; looks like comment\\n\"")? == .String(";;; looks like comment\n")
+    assert parse_edn("\"hello\\n \\r \\t \\\"world\\\" with escaped \\\\ characters\"")?
+        == .String("hello\n \r \t \"world\" with escaped \\ characters")
+    assert parse_edn("\"\\u03BB \\uD83D\\uDE00\"")? == .String("λ 😀")
+
+    // Invalid string escapes / unterminated / unpaired surrogates
+    let bad_strs: [str; 5] = [
+        "\"bad \\g escape\"",
+        "\"unterminated",
+        "\"\\uD800\"",
+        "\"\\uDC00\"",
+        "\"\\u123\"",
+    ]
+    for s in bad_strs {
+        let failed: bool = try { let _ = parse_edn(s)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+
+    // Characters (including named chars, `\uXXXX`, and special delimiter chars from edn-rs)
+    assert parse_edn("\\a")? == .Char(0x61u32)
+    assert parse_edn("\\newline")? == .Char(0x0Au32)
+    assert parse_edn("\\return")? == .Char(0x0Du32)
+    assert parse_edn("\\space")? == .Char(0x20u32)
+    assert parse_edn("\\tab")? == .Char(0x09u32)
+    assert parse_edn("\\u03BB")? == .Char(0x03BBu32)
+    assert parse_edn("\\λ")? == .Char(0x03BBu32)
+
+    let specials: Edn = parse_edn("[\\space \\@ \\` \\tab \\return \\newline \\# \\% \\' \\g \\( \\* \\+ \\, \\- \\. \\/ \\0 \\: \\; \\\\ \\] \\} \\_]")?
+    if specials is .Vector(xs) {
+        assert xs.len() == 24u64
+        assert xs[0u64] == .Char(0x20u32)
+        assert xs[3u64] == .Char(0x09u32)
+        assert xs[4u64] == .Char(0x0Du32)
+        assert xs[5u64] == .Char(0x0Au32)
+        assert xs[13u64] == .Char(0x2Cu32) // comma
+        assert xs[20u64] == .Char(0x5Cu32) // backslash
+    } else {
+        assert false
+    }
+
+    let bad_ch: Option<ErrorKind> = try { let _ = parse_edn("\\unknown")?; .None } catch { e => .Some(e.kind) }
+    assert bad_ch == .Some(.InvalidCharLiteral)
+}
+
+test "edn: symbols and keywords with and without namespaces" {
+    assert parse_edn("foo")? == Edn.symbol("foo")
+    assert parse_edn("ns/foo")? == Edn.symbol_ns("ns", "foo")
+    assert parse_edn("/")? == Edn.symbol("/")
+    assert parse_edn("+")? == Edn.symbol("+")
+    assert parse_edn("-")? == Edn.symbol("-")
+    assert parse_edn(".")? == Edn.symbol(".")
+    assert parse_edn("-foobar")? == Edn.symbol("-foobar")
+    assert parse_edn("+foo+bar+")? == Edn.symbol("+foo+bar+")
+    assert parse_edn("your-hair!-is+_parsed?")? == Edn.symbol("your-hair!-is+_parsed?")
+    assert parse_edn("tTEST")? == Edn.symbol("tTEST")
+    assert parse_edn("fTEST")? == Edn.symbol("fTEST")
+    assert parse_edn("nTEST")? == Edn.symbol("nTEST")
+    assert parse_edn("ns/nil")? == Edn.symbol_ns("ns", "nil")
+    assert parse_edn("ns/true")? == Edn.symbol_ns("ns", "true")
+
+    assert parse_edn(":foo")? == Edn.keyword("foo")
+    assert parse_edn(":ns/foo")? == Edn.keyword_ns("ns", "foo")
+    assert parse_edn(":my.app/user-id")? == Edn.keyword_ns("my.app", "user-id")
+    assert parse_edn(":nil")? == Edn.keyword("nil")
+    assert parse_edn(":true")? == Edn.keyword("true")
+
+    // Invalid symbols and keywords per EDN spec
+    let bad_ids: [str; 8] = [":", "::foo", ":/", ":a/", ":/a", ":a/b/c", "/foo", "foo/"]
+    for s in bad_ids {
+        let failed: bool = try { let _ = parse_edn(s)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+}
+
+test "edn: commas as whitespace, comments, and chained #_ discards" {
+    // Only commas & whitespace -> empty stream in parse_edn_all
+    assert parse_edn_all(",,,,, \r\n,,, ;;; comment\n")?.is_empty()
+    assert parse_edn_all(" ;;; comment without newline")?.is_empty()
+
+    // Commas everywhere
+    let v: Edn = parse_edn("[1,, 2, 3,]")?
+    assert v == Edn.vector([.Int(1i64), .Int(2i64), .Int(3i64)])
+
+    // Single discard
+    assert parse_edn("#_iasdf 234")? == .Int(234i64)
+    assert parse_edn("#_ ,, 234 567")? == .Int(567i64)
+    let empty_after_discard: Option<ErrorKind> = try { let _ = parse_edn("#_ ,, foo")?; .None } catch { e => .Some(e.kind) }
+    assert empty_after_discard == .Some(.UnexpectedEof)
+    assert parse_edn_all("#_ ,, foo")?.is_empty()
+
+    // Chained discard `#_ #_ a b c` discards BOTH `a` and `b`, yielding `c`!
+    assert parse_edn("#_ #_ a b c")? == Edn.symbol("c")
+    assert parse_edn("#_ #_ #_ 1 2 3 4")? == .Int(4i64)
+    assert parse_edn("[:a #_ #_ :b :c :d]")? == Edn.vector([Edn.keyword("a"), Edn.keyword("d")])
+    assert parse_edn("#_\"random comment\" [:a :b :c #_(:hello :world) :d]")?
+        == Edn.vector([Edn.keyword("a"), Edn.keyword("b"), Edn.keyword("c"), Edn.keyword("d")])
+
+    // Complex chained discard from edn-rs
+    let m: Edn = parse_edn("#_ ,, #_{discard again} #_ {:and :again} :okay {:a map}")?
+    assert m == Edn.map([(Edn.keyword("a"), Edn.symbol("map"))])
+
+    // Discard without target fails with MissingDiscardTarget
+    let d_err1: Option<ErrorKind> = try { let _ = parse_edn("#_ ,, ")?; .None } catch { e => .Some(e.kind) }
+    let d_err2: Option<ErrorKind> = try { let _ = parse_edn("[:foo #_ ]")?; .None } catch { e => .Some(e.kind) }
+    let d_err3: Option<ErrorKind> = try { let _ = parse_edn("[#_ #_ :a]")?; .None } catch { e => .Some(e.kind) }
+    let d_err4: Option<ErrorKind> = try { let _ = parse_edn("#_{ 234")?; .None } catch { e => .Some(e.kind) }
+    assert d_err1 == .Some(.MissingDiscardTarget)
+    assert d_err2 == .Some(.MissingDiscardTarget)
+    assert d_err3 == .Some(.MissingDiscardTarget)
+    assert d_err4 == .Some(.UnclosedDelimiter)
+}
+
+test "edn: lists, vectors, maps, sets, odd-map and duplicate validation" {
+    assert parse_edn("()")? == Edn.list([])
+    assert parse_edn("[]")? == Edn.vector([])
+    assert parse_edn("{}")? == Edn.map([])
+    assert parse_edn("#{}")? == Edn.set([])
+
+    // Map with arbitrary key types and order-independent equality
+    let m1: Edn = parse_edn("{:a 1, \"b\" [2 3], [4 5] #{6 7}, nil true}")?
+    let m2: Edn = parse_edn("{nil true, [4 5] #{7 6}, \"b\" [2 3], :a 1}")?
+    assert m1 == m2
+    assert std.Hash.hash(m1) == std.Hash.hash(m2)
+    assert m1.get_kw("a") == .Some(.Int(1i64))
+    assert m1.map_get(.Nil) == .Some(.Bool(true))
+
+    // Odd map elements rejected
+    let odd_err: Option<ErrorKind> = try { let _ = parse_edn("{:a 1 :b}")?; .None } catch { e => .Some(e.kind) }
+    assert odd_err == .Some(.OddMapElements)
+
+    // Duplicate map key rejected by default, accepted with lenient_collections
+    let dup_map: Option<ErrorKind> = try { let _ = parse_edn("{:a 1 :b 2 :a 3}")?; .None } catch { e => .Some(e.kind) }
+    assert dup_map == .Some(.DuplicateMapKey)
+    let lenient_m: Edn = parse_edn_with("{:a 1 :b 2 :a 3}", EdnOptions.lenient_collections())?
+    assert lenient_m is .Map(_)
+
+    // Duplicate set element rejected by default
+    let dup_set: Option<ErrorKind> = try { let _ = parse_edn("#{1 2 3 2}")?; .None } catch { e => .Some(e.kind) }
+    assert dup_set == .Some(.DuplicateSetElement)
+
+    // Large map (> 20 entries) exercises hash-bucket duplicate detection path
+    let big_b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    big_b.push_byte('{')
+    for i in 0u64..24u64 {
+        big_b.push_str(":k")
+        big_b.push_u64(i)
+        big_b.push_byte(' ')
+        big_b.push_u64(i)
+        big_b.push_byte(' ')
+    }
+    big_b.push_byte('}')
+    let big_m: Edn = parse_edn(big_b.to_str())?
+    if big_m is .Map(entries) {
+        assert entries.len() == 24u64
+    } else {
+        assert false
+    }
+    let big_dup_b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    big_dup_b.push_byte('{')
+    for i in 0u64..20u64 {
+        big_dup_b.push_str(":k")
+        big_dup_b.push_u64(i)
+        big_dup_b.push_byte(' ')
+        big_dup_b.push_u64(i)
+        big_dup_b.push_byte(' ')
+    }
+    big_dup_b.push_str(":k5 999}")
+    let big_dup_err: Option<ErrorKind> = try { let _ = parse_edn(big_dup_b.finish())?; .None } catch { e => .Some(e.kind) }
+    assert big_dup_err == .Some(.DuplicateMapKey)
+
+    // Large set (> 20 elements) with duplicate detection
+    let big_s_b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    big_s_b.push_str("#{")
+    for i in 0u64..20u64 {
+        big_s_b.push_u64(i)
+        big_s_b.push_byte(' ')
+    }
+    big_s_b.push_str("7}")
+    let big_set_err: Option<ErrorKind> = try { let _ = parse_edn(big_s_b.finish())?; .None } catch { e => .Some(e.kind) }
+    assert big_set_err == .Some(.DuplicateSetElement)
+}
+
+test "edn: tagged elements (#inst, #uuid, custom tags) and pretty roundtrip" {
+    let inst: Edn = parse_edn("#inst \"2026-12-30T00:00:00Z\"")?
+    assert inst == Edn.tagged("inst", .String("2026-12-30T00:00:00Z"))
+
+    let uuid: Edn = parse_edn("#uuid \"af6d8699-f442-4dfd-8b26-37d80543186b\"")?
+    assert uuid == Edn.tagged("uuid", .String("af6d8699-f442-4dfd-8b26-37d80543186b"))
+
+    let custom: Edn = parse_edn("#myapp/Person ; comment\n #_ ignored {:name \"Leo\" :roles #{:admin :dev} :created #inst \"2026-12-30T00:00:00Z\"}")?
+    let compact: str = to_edn_string(custom)
+    let pretty: str = to_edn_pretty(custom)
+    assert pretty.contains("\n")
+    assert parse_edn(compact)? == custom
+    assert parse_edn(pretty)? == custom
+
+    // Invalid tags
+    let bad_tag1: Option<ErrorKind> = try { let _ = parse_edn("#1bad 42")?; .None } catch { e => .Some(e.kind) }
+    let bad_tag2: Option<ErrorKind> = try { let _ = parse_edn("#myapp/Tag")?; .None } catch { e => .Some(e.kind) }
+    assert bad_tag1 == .Some(.InvalidHashDispatch)
+    assert bad_tag2 == .Some(.InvalidTag)
+}
+
+test "edn: edn_to_json and json_to_edn bidirectional bridge" {
+    let json_in: str = "{\"hello\":\"world\",\"count\":42,\"ratio\":1.5,\"flags\":[true,false,null],\"with space\":\"kept\"}"
+    let edn_val: Edn = json_to_edn(json_in)?
+    assert edn_val.get_kw("hello") == .Some(.String("world"))
+    assert edn_val.get_kw("count") == .Some(.Int(42i64))
+    assert edn_val.map_get(.String("with space")) == .Some(.String("kept"))
+
+    // Roundtrip back to RFC 8259 JSON matches parsed `std.json.Value`
+    let json_out: str = edn_to_json(edn_val)?
+    assert std.json.Value.parse(json_out)? == std.json.Value.parse(json_in)?
+
+    // Direct EDN string to JSON (unwrapping `#inst` and `#uuid`, wrapping custom tags)
+    let edn_src: str = "{:id #uuid \"af6d8699-f442-4dfd-8b26-37d80543186b\" :at #inst \"2026-12-30T00:00:00Z\" :big 9999999999999999999999N :dec 12.34M :custom #myapp/Box [1 2]}"
+    let emitted: str = edn_str_to_json(edn_src)?
+    let jv: std.json.Value = std.json.Value.parse(emitted)?
+    assert jv.get("id")? == .Str { value: "af6d8699-f442-4dfd-8b26-37d80543186b" }
+    assert jv.get("at")? == .Str { value: "2026-12-30T00:00:00Z" }
+
+    // Invalid JSON fails with InvalidJson; non-finite float fails with UnsupportedJsonConversion
+    let bad_j: Option<ErrorKind> = try { let _ = json_to_edn("{invalid")?; .None } catch { e => .Some(e.kind) }
+    assert bad_j == .Some(.InvalidJson)
+    let nan_j: Option<ErrorKind> = try {
+        let _ = edn_to_json(.Float(std.f64.from_bits(0x7FF8_0000_0000_0000u64)))?
+        .None
+    } catch { e => .Some(e.kind) }
+    assert nan_j == .Some(.UnsupportedJsonConversion)
+}
+
+test "edn: parse_edn_all multi-datum and max_depth guard" {
+    let all: Vec<Edn> = parse_edn_all("1 :two \"three\" [4 5] #_ skipped {:k 6}")?
+    assert all.len() == 5u64
+    assert all[0u64] == .Int(1i64)
+    assert all[1u64] == Edn.keyword("two")
+    assert all[2u64] == .String("three")
+    assert all[3u64] == Edn.vector([.Int(4i64), .Int(5i64)])
+    assert all[4u64] == Edn.map([(Edn.keyword("k"), .Int(6i64))])
+
+    let deep: std.text.Builder = std.text.Builder.with_capacity(260u64)
+    for _ in 0u64..129u64 { deep.push_byte('[') }
+    for _ in 0u64..129u64 { deep.push_byte(']') }
+    let deep_err: Option<ErrorKind> = try { let _ = parse_edn(deep.finish())?; .None } catch { e => .Some(e.kind) }
+    assert deep_err == .Some(.MaxDepthExceeded)
+}
+
+test "edn: symbolic floats (##Inf, ##-Inf, ##NaN), -0.0, and string-key JSON mode" {
+    let pinf: Edn = parse_edn("##Inf")?
+    let ninf: Edn = parse_edn("##-Inf")?
+    let nanv: Edn = parse_edn("##NaN")?
+    assert to_edn_string(pinf) == "##Inf"
+    assert to_edn_string(ninf) == "##-Inf"
+    assert to_edn_string(nanv) == "##NaN"
+    assert parse_edn(to_edn_string(nanv))? == nanv
+
+    let bad_sym_float: Option<ErrorKind> = try { let _ = parse_edn("##Unknown")?; .None } catch { e => .Some(e.kind) }
+    assert bad_sym_float == .Some(.InvalidHashDispatch)
+
+    // Negative zero roundtrip
+    let nz: Edn = parse_edn("-0.0")?
+    assert to_edn_string(nz) == "-0.0"
+    assert parse_edn(to_edn_string(nz))? == nz
+
+    // `json_to_edn_with` with `keyword_keys: false` keeps all keys as String
+    let str_keys: Edn = json_to_edn_with("{\"a\":1,\"b\":2}", EdnJsonOptions { keyword_keys: false })?
+    assert str_keys.map_get(.String("a")) == .Some(.Int(1i64))
+    assert str_keys.get_kw("a") == .None
+}

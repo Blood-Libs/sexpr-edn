@@ -1,0 +1,179 @@
+/// Source positions, structured error kinds, and `Error` diagnostics
+/// shared across S-Expressions (R7RS / Common Lisp / Emacs Lisp),
+/// Rivest Canonical S-Expressions (`csexp`), and Clojure EDN.
+namespace sexpr_edn
+
+/// Default maximum nesting depth for recursive containers and chained discards.
+pub const DEFAULT_MAX_DEPTH: u64 = 128u64
+
+/// 1-based line and Unicode scalar column plus 0-based byte offset within an input buffer.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub struct Position {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+/// Returns the start-of-file position (line 1, column 1, byte 0).
+@inline
+pub fn Position.start() -> Position {
+    Position { line: 1u64, col: 1u64, byte_offset: 0u64 }
+}
+
+/// Computes `Position` at `byte_offset` in `src` (counting `\n` and `\r\n` as single line breaks
+/// and UTF-8 scalar leads as columns) with zero heap allocations.
+@overflow(wrap)
+pub fn Position.from_offset(src: [u8], byte_offset: u64) -> Position {
+    let limit: u64 = if byte_offset < src.len() { byte_offset } else { src.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = src[i]
+        if b == '\n' {
+            line += 1u64
+            col = 1u64
+            i += 1u64
+        } else if b == '\r' {
+            line += 1u64
+            col = 1u64
+            if i + 1u64 < limit && src[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b < 0x80u8 {
+            col += 1u64
+            i += 1u64
+        } else {
+            col += 1u64
+            if b < 0xE0u8 {
+                i += 2u64
+            } else if b < 0xF0u8 {
+                i += 3u64
+            } else {
+                i += 4u64
+            }
+        }
+    }
+    Position { line, col, byte_offset: limit }
+}
+
+/// Formats `p` as `"line:col"`.
+pub fn Position.format(p: Position) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    b.push_u64(p.line)
+    b.push_byte(':')
+    b.push_u64(p.col)
+    b.finish()
+}
+
+/// Structured classification of all S-Expression, Rivest `csexp`, and Clojure EDN errors.
+@derive(Copy, Eq, Hash, std.Show)
+pub enum ErrorKind {
+    UnexpectedEof,
+    UnexpectedByte,
+    UnexpectedCloseDelimiter,
+    UnclosedDelimiter,
+    UnclosedString,
+    UnclosedComment,
+    UnclosedSymbol,
+    InvalidEscape,
+    InvalidUnicodeEscape,
+    InvalidCharLiteral,
+    InvalidNumber,
+    NumberOverflow,
+    InvalidDot,
+    InvalidByteVector,
+    InvalidHashDispatch,
+    InvalidKeyword,
+    InvalidSymbol,
+    InvalidTag,
+    OddMapElements,
+    DuplicateMapKey,
+    DuplicateSetElement,
+    MissingDiscardTarget,
+    TrailingData,
+    MaxDepthExceeded,
+    InvalidUtf8,
+    InvalidCsexpLength,
+    InvalidCsexpDisplayHint,
+    InvalidCsexpTransport,
+    InvalidJson,
+    UnsupportedJsonConversion,
+}
+
+/// Structured parse, validation, encoding, or conversion error with 1-based line/column
+/// and 0-based byte offset.
+@derive(Eq, Hash, std.Show)
+pub struct Error {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+    pub kind: ErrorKind,
+    pub message: str = "",
+}
+
+/// Constructs an `Error` resolving `line` and `col` from `src` at `byte_offset`.
+@inline
+pub fn Error.at(src: [u8], byte_offset: u64, kind: ErrorKind, message: str) -> Error {
+    let pos: Position = Position.from_offset(src, byte_offset)
+    Error {
+        line: pos.line,
+        col: pos.col,
+        byte_offset: pos.byte_offset,
+        kind,
+        message: message.clone(),
+    }
+}
+
+/// Constructs an `Error` with an explicit byte offset and static/empty message without scanning
+/// or allocating on the heap (safe under `@budget(max_heap_allocs: 0)`).
+@inline
+pub fn Error.at_byte(byte_offset: u64, kind: ErrorKind) -> Error {
+    Error {
+        line: 1u64,
+        col: byte_offset + 1u64,
+        byte_offset,
+        kind,
+        message: "",
+    }
+}
+
+/// Constructs an `Error` without source location (line 0, col 0, byte 0).
+@inline
+pub fn Error.without_pos(kind: ErrorKind, message: str) -> Error {
+    Error {
+        line: 0u64,
+        col: 0u64,
+        byte_offset: 0u64,
+        kind,
+        message: message.clone(),
+    }
+}
+
+/// Returns the `Position` recorded on this error.
+@inline
+pub fn Error.position(e: Error) -> Position {
+    Position { line: e.line, col: e.col, byte_offset: e.byte_offset }
+}
+
+/// Human-readable one-line diagnostic summary.
+pub fn Error.format(e: Error) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    b.push_show(e.kind)
+    if !e.message.is_empty() {
+        b.push_str(": ")
+        b.push_str(e.message)
+    }
+    if e.line > 0u64 {
+        b.push_str(" at ")
+        b.push_u64(e.line)
+        b.push_byte(':')
+        b.push_u64(e.col)
+        b.push_str(" (byte ")
+        b.push_u64(e.byte_offset)
+        b.push_byte(')')
+    }
+    b.finish()
+}

@@ -1,0 +1,345 @@
+/// Comprehensive S-Expression test suite porting key cases from `rotty/lexpr-rs`
+/// plus Scheme R7RS, Common Lisp, and Emacs Lisp dialect tests.
+namespace sexpr_edn
+
+priv fn check_rt_r7rs(val: SExpr, expected: str) needs { std.r#test.Asserts } fails { Error } {
+    let printed: str = to_sexpr_string(val)
+    assert printed == expected
+    let parsed: SExpr = parse_sexpr(printed)?
+    assert parsed == val
+}
+
+priv fn check_rt_elisp(val: SExpr, expected: str) needs { std.r#test.Asserts } fails { Error } {
+    let printed: str = to_sexpr_string_with(val, SExprPrintOptions.elisp())
+    assert printed == expected
+    let parsed: SExpr = parse_sexpr_with(printed, SExprOptions.elisp())?
+    assert parsed == val
+}
+
+test "sexpr: atoms, booleans, nil, and multi-datum parse_sexpr_all (lexpr-rs parity)" {
+    let xs: Vec<SExpr> = parse_sexpr_all("foo-symbol :prefix-keyword postfix-keyword: #t #f #true #false #nil 100 -42 +23 4.5")?
+    assert xs.len() == 12u64
+    assert xs[0u64] == .Symbol("foo-symbol")
+    assert xs[1u64] == .Symbol(":prefix-keyword")
+    assert xs[2u64] == .Symbol("postfix-keyword:")
+    assert xs[3u64] == .Bool(true)
+    assert xs[4u64] == .Bool(false)
+    assert xs[5u64] == .Bool(true)
+    assert xs[6u64] == .Bool(false)
+    assert xs[7u64] == .Nil
+    assert xs[8u64] == .Int(100i64)
+    assert xs[9u64] == .Int(-42i64)
+    assert xs[10u64] == .Int(23i64)
+    assert xs[11u64] == .Float(4.5)
+}
+
+test "sexpr: integers, radix prefixes, floats, and overflow boundaries" {
+    check_rt_r7rs(.Int(0i64), "0")?
+    check_rt_r7rs(.Int(std.i64.MAX), "9223372036854775807")?
+    check_rt_r7rs(.Int(std.i64.MIN), "-9223372036854775808")?
+    check_rt_r7rs(.UInt(std.u64.MAX), "18446744073709551615")?
+    check_rt_r7rs(.Float(1.5), "1.5")?
+    check_rt_r7rs(.Float(-0.5), "-0.5")?
+
+    assert parse_sexpr("0.5e10")? == .Float(5000000000.0)
+    assert parse_sexpr("-0.5e10")? == .Float(-5000000000.0)
+    assert parse_sexpr("#x42")? == .Int(0x42i64)
+    assert parse_sexpr("#xDEADBEEF")? == .Int(0xDEAD_BEEFi64)
+    assert parse_sexpr("#x-23")? == .Int(-0x23i64)
+    assert parse_sexpr("#x+23")? == .Int(0x23i64)
+    assert parse_sexpr("#b1010")? == .Int(10i64)
+    assert parse_sexpr("#b-100")? == .Int(-4i64)
+    assert parse_sexpr("#b-111")? == .Int(-7i64)
+    assert parse_sexpr("#o0777")? == .Int(511i64)
+    assert parse_sexpr("#o1764")? == .Int(1012i64)
+    assert parse_sexpr("#d-99")? == .Int(-99i64)
+    assert parse_sexpr("#i#x10")? == .Float(16.0)
+    assert parse_sexpr("#e#x10")? == .Int(16i64)
+
+    // R7RS special floats roundtrip
+    let pinf: SExpr = parse_sexpr("+inf.0")?
+    let ninf: SExpr = parse_sexpr("-inf.0")?
+    let pnan: SExpr = parse_sexpr("+nan.0")?
+    let nnan: SExpr = parse_sexpr("-nan.0")?
+    assert to_sexpr_string(pinf) == "+inf.0"
+    assert to_sexpr_string(ninf) == "-inf.0"
+    assert to_sexpr_string(pnan) == "+nan.0"
+    assert to_sexpr_string(nnan) == "-nan.0"
+    assert parse_sexpr(to_sexpr_string(pnan))? == pnan
+    assert parse_sexpr(to_sexpr_string(nnan))? == nnan
+
+    // Out-of-range integer fails with NumberOverflow
+    let ov1: Option<ErrorKind> = try { let _ = parse_sexpr("18446744073709551616")?; .None } catch { e => .Some(e.kind) }
+    let ov2: Option<ErrorKind> = try { let _ = parse_sexpr("-9223372036854775809")?; .None } catch { e => .Some(e.kind) }
+    assert ov1 == .Some(.NumberOverflow)
+    assert ov2 == .Some(.NumberOverflow)
+}
+
+test "sexpr: peculiar symbols, special initials, Unicode symbols, and pipe-quoted symbols" {
+    let specials: str = "!$%&*/:<=>?@^_~"
+    for i in 0u64..specials.len() {
+        let sym: str = specials[i..i + 1u64].clone()
+        check_rt_r7rs(.Symbol(sym.clone()), sym)?
+    }
+    let peculiars: [str; 7] = ["+", "+foo", "-", "-foo", "..", ".foo", "..."]
+    for p in peculiars {
+        check_rt_r7rs(.Symbol(p.clone()), p)?
+    }
+    check_rt_r7rs(.Symbol("λ-test-ω"), "λ-test-ω")?
+    check_rt_r7rs(.Symbol("$?:!"), "$?:!")?
+
+    // Pipe-quoted symbols with spaces, escapes, empty symbol, and numeric-looking symbol
+    assert parse_sexpr("|hello world|")? == .Symbol("hello world")
+    assert parse_sexpr("|a\\|b\\\\c|")? == .Symbol("a|b\\c")
+    assert parse_sexpr("|\\x41;B|")? == .Symbol("AB")
+    assert parse_sexpr("||")? == .Symbol("")
+    check_rt_r7rs(.Symbol("hello world"), "|hello world|")?
+    check_rt_r7rs(.Symbol(""), "||")?
+    check_rt_r7rs(.Symbol("."), "|.|")?
+    check_rt_r7rs(.Symbol("123"), "|123|")?
+
+    // Standalone dot outside list is rejected
+    let dot_err: Option<ErrorKind> = try { let _ = parse_sexpr(".")?; .None } catch { e => .Some(e.kind) }
+    assert dot_err == .Some(.InvalidDot)
+}
+
+test "sexpr: keyword syntaxes, Racket #%symbol, and leading-digit symbols" {
+    check_rt_r7rs(.Keyword("foo"), "#:foo")?
+    check_rt_r7rs(.Keyword("kebab-keyword"), "#:kebab-keyword")?
+
+    // Disabled octothorpe keyword rejects `#:kw`
+    let no_kw_err: Option<ErrorKind> = try {
+        let _ = parse_sexpr_with("#:octothorpe", SExprOptions.scheme_no_keywords())?
+        .None
+    } catch { e => .Some(e.kind) }
+    assert no_kw_err == .Some(.InvalidHashDispatch)
+
+    // Colon prefix and postfix keyword syntaxes
+    let prefix_opts: SExprOptions = SExprOptions { allow_octothorpe_kw: false, allow_colon_prefix_kw: true }
+    let postfix_opts: SExprOptions = SExprOptions { allow_octothorpe_kw: false, allow_colon_postfix_kw: true }
+    assert parse_sexpr_with(":prefix", prefix_opts)? == .Keyword("prefix")
+    assert parse_sexpr_with("postfix:", postfix_opts)? == .Keyword("postfix")
+
+    // Racket #%symbol
+    let racket_opts: SExprOptions = SExprOptions { racket_hash_percent: true }
+    assert parse_sexpr_with("#%app", racket_opts)? == .Symbol("#%app")
+
+    // Leading-digit symbols (Elisp / UUID tokens)
+    let digit_sym_opts: SExprOptions = SExprOptions { leading_digit_symbols: true }
+    let xs: Vec<SExpr> = parse_sexpr_all_with("55033ea4-52b5-46f6-b909-193ee90f64f8 1234", digit_sym_opts)?
+    assert xs.len() == 2u64
+    assert xs[0u64] == .Symbol("55033ea4-52b5-46f6-b909-193ee90f64f8")
+    assert xs[1u64] == .Int(1234i64)
+}
+
+test "sexpr: R7RS and Elisp characters" {
+    assert parse_sexpr("#\\x")? == .Char(0x78u32)
+    assert parse_sexpr("#\\ ")? == .Char(0x20u32)
+    assert parse_sexpr("#\\‽")? == .Char(0x203Du32)
+    assert parse_sexpr("#\\nul")? == .Char(0x00u32)
+    assert parse_sexpr("#\\alarm")? == .Char(0x07u32)
+    assert parse_sexpr("#\\backspace")? == .Char(0x08u32)
+    assert parse_sexpr("#\\tab")? == .Char(0x09u32)
+    assert parse_sexpr("#\\linefeed")? == .Char(0x0Au32)
+    assert parse_sexpr("#\\newline")? == .Char(0x0Au32)
+    assert parse_sexpr("#\\vtab")? == .Char(0x0Bu32)
+    assert parse_sexpr("#\\page")? == .Char(0x0Cu32)
+    assert parse_sexpr("#\\return")? == .Char(0x0Du32)
+    assert parse_sexpr("#\\esc")? == .Char(0x1Bu32)
+    assert parse_sexpr("#\\space")? == .Char(0x20u32)
+    assert parse_sexpr("#\\delete")? == .Char(0x7Fu32)
+    assert parse_sexpr("#\\x41")? == .Char(0x41u32)
+    assert parse_sexpr("#\\x03BB")? == .Char(0x03BBu32)
+
+    // Unicode char printing roundtrip
+    check_rt_r7rs(.Char(0xFB01u32), "#\\xfb01")?
+    check_rt_r7rs(.Char(0x0101u32), "#\\x101")?
+    assert parse_sexpr("#\\ﬁ")? == .Char(0xFB01u32)
+
+    // Elisp characters
+    check_rt_elisp(.Char(0x78u32), "?x")?
+    check_rt_elisp(.Char(0x5Cu32), "?\\\\")?
+    check_rt_elisp(.Char(0x1Bu32), "?\\x1b")?
+    assert parse_sexpr_with("?\\n", SExprOptions.elisp())? == .Char(0x0Au32)
+    assert parse_sexpr_with("?\\t", SExprOptions.elisp())? == .Char(0x09u32)
+    assert parse_sexpr_with("?\\u203d", SExprOptions.elisp())? == .Char(0x203Du32)
+    assert parse_sexpr_with("?\\U0010ffff", SExprOptions.elisp())? == .Char(0x10FFFFu32)
+    assert parse_sexpr_with("?\\N{U+203d}", SExprOptions.elisp())? == .Char(0x203Du32)
+    assert parse_sexpr_with("?\\141", SExprOptions.elisp())? == .Char(0x61u32)
+}
+
+test "sexpr: R7RS and Elisp strings and escapes" {
+    assert parse_sexpr("\"A plain string\"")? == .String("A plain string")
+    assert parse_sexpr("\"\\a\\b\\t\\n\\v\\f\\r\\\"\\\\\\|\"")? == .String("\u{7}\u{8}\t\n\u{b}\u{c}\r\"\\|")
+    assert parse_sexpr("\"\\x41;bc\"")? == .String("Abc")
+    assert parse_sexpr("\"\\x41; bc\"")? == .String("A bc")
+    assert parse_sexpr("\"\\x41bc;\"")? == .String("\u{41bc}")
+    assert parse_sexpr("\"\\x00000041;\"")? == .String("A")
+    assert parse_sexpr("\"\\x0010FFFF;\"")? == .String("\u{10ffff}")
+    // Line continuation
+    assert parse_sexpr("\"hello \\\n   world\"")? == .String("hello world")
+
+    // Invalid R7RS hex escapes
+    let bad_hex: [str; 5] = ["\"\\x41\"", "\"\\x;\"", "\"\\x41bx;\"", "\"\\x00110000;\"", "\"\\xD800;\""]
+    for s in bad_hex {
+        let failed: bool = try { let _ = parse_sexpr(s)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+
+    // Elisp string escapes and unibyte strings
+    assert parse_sexpr_with("\"\\t\\^B\"", SExprOptions.elisp())? == .String("\t\u{2}")
+    assert parse_sexpr_with("\"Hello\\ World\"", SExprOptions.elisp())? == .String("HelloWorld")
+    assert parse_sexpr_with("\"\\u41bcabc\"", SExprOptions.elisp())? == .String("\u{41bc}abc")
+    assert parse_sexpr_with("\"\\U0010FFFFABC\"", SExprOptions.elisp())? == .String("\u{10ffff}ABC")
+    assert parse_sexpr_with("\"\\N{U+10FFFF}\\N{U+203D}\"", SExprOptions.elisp())? == .String("\u{10ffff}\u{203d}")
+    let expected_bs: Vec<u8> = [1u8, 255u8, 3u8]
+    check_rt_elisp(.Bytes(move expected_bs), "\"\\001\\377\\003\"")?
+    assert parse_sexpr_with("\"\\x01\\x02\\xFF\"", SExprOptions.elisp())? == .Bytes([1u8, 2u8, 255u8])
+    let mix_err: bool = try {
+        let _ = parse_sexpr_with("\"\\xFC\\N{U+203D}\"", SExprOptions.elisp())?
+        false
+    } catch { Error { .. } => true }
+    assert mix_err
+}
+
+test "sexpr: lists, dotted pairs, improper lists, cons normalization, and brackets" {
+    assert parse_sexpr("()")? == .Null
+    assert parse_sexpr("[]")? == .Null
+    assert parse_sexpr("(1 . (2 . (3 . ())))")? == parse_sexpr("(1 2 3)")?
+    assert parse_sexpr("[1 2 3]")? == parse_sexpr("(1 2 3)")?
+    assert parse_sexpr("(1 . 2)")? == SExpr.cons(.Int(1i64), .Int(2i64))
+    assert parse_sexpr("(1 hello . 2)")? == SExpr.dotted_list([.Int(1i64), .Symbol("hello")], .Int(2i64))
+    check_rt_r7rs(parse_sexpr("(((#nil . $?:!)))")?, "(((#nil . $?:!)))")?
+    check_rt_r7rs(
+        parse_sexpr("(((((42 . a-symbol) . $?:!) . \"\") . #f) . #nil)")?,
+        "(((((42 . a-symbol) . $?:!) . \"\") . #f) . #nil)",
+    )?
+
+    // car / cdr helpers
+    let pair: SExpr = parse_sexpr("(10 20 . 30)")?
+    assert pair.car() == .Some(.Int(10i64))
+    assert pair.cdr() == .Some(SExpr.cons(.Int(20i64), .Int(30i64)))
+
+    // Broken lists rejected
+    let broken: [str; 6] = ["(.)", "(. foo)", "(1 2 .)", "(1 2 . 3 4)", "(1 2 . 3 . 4)", "(1 2]"]
+    for b in broken {
+        let failed: bool = try { let _ = parse_sexpr(b)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+
+    // Common Lisp & Elisp `nil` and `t`
+    assert parse_sexpr_with("(1 . nil)", SExprOptions.elisp())? == parse_sexpr("(1)")?
+    assert parse_sexpr_with("(nil t :kw [1 2])", SExprOptions.elisp())? == SExpr.list([
+        .Null,
+        .Bool(true),
+        .Keyword("kw"),
+        .Vector([.Int(1i64), .Int(2i64)]),
+    ])
+    assert parse_sexpr_with("(t nil :foo)", SExprOptions.common_lisp())? == SExpr.list([
+        .Bool(true),
+        .Null,
+        .Keyword("foo"),
+    ])
+}
+
+test "sexpr: vectors, bytevectors, comments, nested #| |#, and #; datum comments" {
+    check_rt_r7rs(.Vector([]), "#()")?
+    check_rt_r7rs(.Vector([.Int(1i64), .Int(2i64), .Int(3i64)]), "#(1 2 3)")?
+    check_rt_elisp(.Vector([.Int(1i64), .Int(2i64)]), "[1 2]")?
+
+    check_rt_r7rs(.Bytes([1u8, 2u8, 3u8]), "#u8(1 2 3)")?
+    assert parse_sexpr("#vu8(0 128 255)")? == .Bytes([0u8, 128u8, 255u8])
+    let bad_bv: [str; 4] = ["#u8(0 256 3)", "#u8(-1)", "#u8(0.0 1)", "#u8(test 1)"]
+    for b in bad_bv {
+        let failed: bool = try { let _ = parse_sexpr(b)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+
+    // Line comments + nested `#| ... |#` comments
+    let with_comments: str = ";; leading comment\n#| outer #| nested #| deep |# back |# done |# (1 #| mid |# 2 ; eol\n 3)"
+    assert parse_sexpr(with_comments)? == parse_sexpr("(1 2 3)")?
+
+    // Unclosed nested block comment fails with UnclosedComment
+    let unclosed_cmt: Option<ErrorKind> = try {
+        let _ = parse_sexpr("#| outer #| inner |# missing")?
+        .None
+    } catch { e => .Some(e.kind) }
+    assert unclosed_cmt == .Some(.UnclosedComment)
+
+    // Datum comments `#;` (including chained `#; #;`)
+    assert parse_sexpr("#; ignored 42")? == .Int(42i64)
+    assert parse_sexpr("(1 #; (2 3 4) 5)")? == parse_sexpr("(1 5)")?
+    assert parse_sexpr("#; #; a b c")? == .Symbol("c")
+    assert parse_sexpr("(a #; #; b c d)")? == parse_sexpr("(a d)")?
+    let bad_dc: Option<ErrorKind> = try { let _ = parse_sexpr("(1 #;)")?; .None } catch { e => .Some(e.kind) }
+    assert bad_dc == .Some(.MissingDiscardTarget)
+}
+
+test "sexpr: quote, quasiquote, unquote, unquote-splicing, pretty printer, and max_depth" {
+    assert parse_sexpr("'1")? == parse_sexpr("(quote 1)")?
+    assert parse_sexpr("'(1 2 3)")? == parse_sexpr("(quote (1 2 3))")?
+    assert parse_sexpr("`1")? == parse_sexpr("(quasiquote 1)")?
+    assert parse_sexpr(",x")? == parse_sexpr("(unquote x)")?
+    assert parse_sexpr(",@(1 2)")? == parse_sexpr("(unquote-splicing (1 2))")?
+    assert parse_sexpr("`(foo ,@bar ,baz 5)")? == parse_sexpr("(quasiquote (foo (unquote-splicing bar) (unquote baz) 5))")?
+
+    // Pretty printer roundtrip on nested Lisp definition
+    let form: SExpr = parse_sexpr("(define (fib n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))")?
+    let pretty: str = to_sexpr_pretty(form)
+    assert pretty.contains("\n")
+    assert parse_sexpr(pretty)? == form
+
+    // Error line/col/byte_offset accuracy
+    let err: Option<Error> = try {
+        let _ = parse_sexpr("(a b\n  (c . ))")?
+        .None
+    } catch { e => .Some(e) }
+    assert err is .Some(_)
+    if err is .Some(e) {
+        assert e.line == 2u64
+        assert e.col == 6u64
+        assert e.kind == .InvalidDot
+    }
+
+    // Max depth guard (129 nested parens > 128)
+    let deep: std.text.Builder = std.text.Builder.with_capacity(260u64)
+    for _ in 0u64..129u64 { deep.push_byte('(') }
+    for _ in 0u64..129u64 { deep.push_byte(')') }
+    let deep_err: Option<ErrorKind> = try {
+        let _ = parse_sexpr(deep.finish())?
+        .None
+    } catch { e => .Some(e.kind) }
+    assert deep_err == .Some(.MaxDepthExceeded)
+}
+
+test "sexpr: long flat list (5000 elements) parses and prints without stack overflow" {
+    let b: std.text.Builder = std.text.Builder.with_capacity(26000u64)
+    b.push_byte('(')
+    for i in 0u64..5000u64 {
+        if i > 0u64 { b.push_byte(' ') }
+        b.push_u64(i)
+    }
+    b.push_byte(')')
+    let src: str = b.finish()
+    let parsed: SExpr = parse_sexpr(src)?
+    assert to_sexpr_string(parsed) == src
+}
+
+test "sexpr: empty/comment-only streams, UTF-8 escapes, and R6RS/CL print options" {
+    assert parse_sexpr_all("")?.is_empty()
+    assert parse_sexpr_all("  ; only comment\n #| block with # and | inside |# ")?.is_empty()
+    let empty_err: Option<ErrorKind> = try { let _ = parse_sexpr("  ; comment only")?; .None } catch { e => .Some(e.kind) }
+    assert empty_err == .Some(.UnexpectedEof)
+
+    // UTF-8 string with escapes (slow path) and without escapes (fast path)
+    let u1: SExpr = parse_sexpr("\"olá mundo 😀\"")?
+    let u2: SExpr = parse_sexpr("\"olá\\nmundo\\t😀\"")?
+    assert parse_sexpr(to_sexpr_string(u1))? == u1
+    assert parse_sexpr(to_sexpr_string(u2))? == u2
+
+    // R6RS bytevector print + Common Lisp print options
+    let r6_opts: SExprPrintOptions = SExprPrintOptions { bytes_r6rs: true }
+    assert to_sexpr_string_with(.Bytes([10u8, 20u8]), r6_opts) == "#vu8(10 20)"
+    let cl_form: SExpr = SExpr.list([.Keyword("ok"), .Bool(true), .Bool(false), .Nil])
+    assert to_sexpr_string_with(cl_form, SExprPrintOptions.common_lisp()) == "(:ok t nil nil)"
+}

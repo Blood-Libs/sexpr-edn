@@ -1,0 +1,404 @@
+/// 256-byte O(1) ASCII classification LUTs, total-order `f64` equality/hashing,
+/// UTF-8 scalar decoding, and formatting primitives shared across `sexpr`, `csexp`, and `edn`.
+namespace sexpr_edn
+
+// --- S-Expression 256-byte ASCII LUT bitflags ---
+pub const SX_WS: u8 = 1u8
+pub const SX_DELIM: u8 = 2u8
+pub const SX_DIGIT: u8 = 4u8
+pub const SX_HEX: u8 = 8u8
+pub const SX_OCT: u8 = 16u8
+pub const SX_SYM_SIMPLE: u8 = 32u8
+
+/// 256-byte classification LUT for R7RS / Common Lisp / Emacs Lisp tokens.
+/// - `SX_WS` (1): ASCII whitespace (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `' '`)
+/// - `SX_DELIM` (2): whitespace or `( ) [ ] " ; |`
+/// - `SX_DIGIT` (4): `'0'..'9'`
+/// - `SX_HEX` (8): `'0'..'9'`, `'A'..'F'`, `'a'..'f'`
+/// - `SX_OCT` (16): `'0'..'7'`
+/// - `SX_SYM_SIMPLE` (32): printable ASCII valid inside an unescaped symbol (non-delim, not `#`, `'`, `` ` ``, `,`, `\`)
+pub const SEXPR_LUT: [u8; 256] = [
+    // 0x00..0x0F: 0x09=\t, 0x0A=\n, 0x0B=\v, 0x0C=\f, 0x0D=\r
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 0, 0,
+    // 0x10..0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F: ' '=3, '!'=32, '"'=2, '#'=0, '$'=32, '%'=32, '&'=32, '\''=0, '('=2, ')'=2, '*'=32, '+'=32, ','=0, '-'=32, '.'=32, '/'=32
+    3, 32, 2, 0, 32, 32, 32, 0, 2, 2, 32, 32, 0, 32, 32, 32,
+    // 0x30..0x3F: '0'..'7'=60 (4+8+16+32), '8'..'9'=44 (4+8+32), ':'=32, ';'=2, '<'=32, '='=32, '>'=32, '?'=32
+    60, 60, 60, 60, 60, 60, 60, 60, 44, 44, 32, 2, 32, 32, 32, 32,
+    // 0x40..0x4F: '@'=32, 'A'..'F'=40 (8+32), 'G'..'O'=32
+    32, 40, 40, 40, 40, 40, 40, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    // 0x50..0x5F: 'P'..'Z'=32, '['=2, '\\'=0, ']'=2, '^'=32, '_'=32
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 2, 0, 2, 32, 32,
+    // 0x60..0x6F: '`'=0, 'a'..'f'=40 (8+32), 'g'..'o'=32
+    0, 40, 40, 40, 40, 40, 40, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    // 0x70..0x7F: 'p'..'z'=32, '{'=32, '|'=2, '}'=32, '~'=32, DEL=0
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 2, 32, 32, 0,
+    // 0x80..0xFF: non-ASCII UTF-8 bytes allowed in Unicode symbols
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+]
+
+// --- EDN 256-byte ASCII LUT bitflags ---
+pub const EDN_WS: u8 = 1u8
+pub const EDN_DELIM: u8 = 2u8
+pub const EDN_SYM_START: u8 = 4u8
+pub const EDN_SYM_CONT: u8 = 8u8
+
+/// 256-byte classification LUT for Clojure EDN (`edn-format/edn`):
+/// - `EDN_WS` (1): whitespace including `,` (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `' '`, `','`)
+/// - `EDN_DELIM` (2): EDN_WS or `( ) [ ] { } " ;`
+/// - `EDN_SYM_START` (4): valid EDN symbol initial bytes (letters, `* ! _ ? $ % & = < > + - . /`, non-ASCII)
+/// - `EDN_SYM_CONT` (8): valid EDN symbol continuation bytes (`EDN_SYM_START` + digits + `#` + `:` + `'`)
+pub const EDN_LUT: [u8; 256] = [
+    // 0x00..0x0F: 0x09..0x0D = WS+DELIM (3)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 0, 0,
+    // 0x10..0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F: ' '=3, '!'=12, '"'=2, '#'=8, '$'=12, '%'=12, '&'=12, '\''=12, '('=2, ')'=2, '*'=12, '+'=12, ','=3, '-'=12, '.'=12, '/'=12
+    3, 12, 2, 8, 12, 12, 12, 12, 2, 2, 12, 12, 3, 12, 12, 12,
+    // 0x30..0x3F: '0'..'9'=8, ':'=8, ';'=2, '<'=12, '='=12, '>'=12, '?'=12
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 2, 12, 12, 12, 12,
+    // 0x40..0x4F: '@'=0, 'A'..'O'=12
+    0, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    // 0x50..0x5F: 'P'..'Z'=12, '['=2, '\\'=0, ']'=2, '^'=0, '_'=12
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 2, 0, 2, 0, 12,
+    // 0x60..0x6F: '`'=0, 'a'..'o'=12
+    0, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    // 0x70..0x7F: 'p'..'z'=12, '{'=2, '|'=0, '}'=2, '~'=0, DEL=0
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 2, 0, 2, 0, 0,
+    // 0x80..0xFF: non-ASCII UTF-8 bytes allowed in Unicode EDN symbols/keywords
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+]
+
+// --- Rivest Canonical S-Expression 256-byte LUT bitflags ---
+pub const CS_WS: u8 = 1u8
+pub const CS_TOKEN: u8 = 2u8
+pub const CS_DIGIT: u8 = 4u8
+pub const CS_B64: u8 = 8u8
+
+/// 256-byte classification LUT for Rivest S-Expressions (canonical, transport, advanced):
+/// - `CS_WS` (1): `' '`, `\t`, `\n`, `\x0B`, `\x0C`, `\r`
+/// - `CS_TOKEN` (2): Rivest token chars (`A-Z`, `a-z`, `0-9`, `-`, `.`, `/`, `_`, `:`, `*`, `+`, `=`)
+/// - `CS_DIGIT` (4): `'0'..'9'`
+/// - `CS_B64` (8): Base64 alphabet (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`)
+pub const CSEXP_LUT: [u8; 256] = [
+    // 0x00..0x0F: 0x09..0x0D = WS (1)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
+    // 0x10..0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F: ' '=1, '*'=2, '+'=10 (2+8), '-'=2, '.'=2, '/'=10 (2+8)
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 10, 0, 2, 2, 10,
+    // 0x30..0x3F: '0'..'9'=14 (2+4+8), ':'=2, '='=10 (2+8)
+    14, 14, 14, 14, 14, 14, 14, 14, 14, 14, 2, 0, 0, 10, 0, 0,
+    // 0x40..0x4F: 'A'..'O'=10 (2+8)
+    0, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    // 0x50..0x5F: 'P'..'Z'=10 (2+8), '_'=2
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 0, 0, 0, 0, 2,
+    // 0x60..0x6F: 'a'..'o'=10 (2+8)
+    0, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    // 0x70..0x7F: 'p'..'z'=10 (2+8)
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 0, 0, 0, 0, 0,
+    // 0x80..0xFF
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// O(1) hex nibble decode table (`0..15` for ASCII hex digits, `255` otherwise).
+@inline
+pub fn hex_val(b: u8) -> u8 {
+    std.enc.HEX_VALUES[b.to_u64()]
+}
+
+@inline
+pub fn is_sexpr_ws(b: u8) -> bool {
+    (SEXPR_LUT[b.to_u64()] & SX_WS) != 0u8
+}
+
+@inline
+pub fn is_sexpr_delim(b: u8) -> bool {
+    (SEXPR_LUT[b.to_u64()] & SX_DELIM) != 0u8
+}
+
+@inline
+pub fn is_edn_ws(b: u8) -> bool {
+    (EDN_LUT[b.to_u64()] & EDN_WS) != 0u8
+}
+
+@inline
+pub fn is_edn_delim(b: u8) -> bool {
+    (EDN_LUT[b.to_u64()] & EDN_DELIM) != 0u8
+}
+
+@inline
+pub fn is_edn_sym_start(b: u8) -> bool {
+    (EDN_LUT[b.to_u64()] & EDN_SYM_START) != 0u8
+}
+
+@inline
+pub fn is_edn_sym_cont(b: u8) -> bool {
+    (EDN_LUT[b.to_u64()] & EDN_SYM_CONT) != 0u8
+}
+
+@inline
+pub fn is_csexp_ws(b: u8) -> bool {
+    (CSEXP_LUT[b.to_u64()] & CS_WS) != 0u8
+}
+
+@inline
+pub fn is_csexp_token(b: u8) -> bool {
+    (CSEXP_LUT[b.to_u64()] & CS_TOKEN) != 0u8
+}
+
+@inline
+pub fn is_csexp_digit(b: u8) -> bool {
+    (CSEXP_LUT[b.to_u64()] & CS_DIGIT) != 0u8
+}
+
+@inline
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// --- Total-order `f64` equality and hashing (NaN-safe, `-0.0` aware) ---
+
+@inline
+pub fn f64_total_eq(a: f64, b: f64) -> bool {
+    let ba: u64 = a.to_bits()
+    let bb: u64 = b.to_bits()
+    if ba == bb {
+        return true
+    }
+    if a != a && b != b {
+        return (ba >> 63u64) == (bb >> 63u64)
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+pub fn f64_total_hash(x: f64) -> u64 {
+    let bits: u64 = if x != x {
+        if (x.to_bits() >> 63u64) != 0u64 {
+            0xFFF8_0000_0000_0000u64
+        } else {
+            0x7FF8_0000_0000_0000u64
+        }
+    } else {
+        x.to_bits()
+    }
+    bits ^ (bits >> 33u64)
+}
+
+@inline
+pub fn is_f64_nan(x: f64) -> bool {
+    x != x
+}
+
+@inline
+pub fn is_f64_inf(x: f64) -> bool {
+    let bits: u64 = x.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    bits == 0x7FF0_0000_0000_0000u64
+}
+
+@inline
+pub fn is_f64_finite(x: f64) -> bool {
+    let exp: u64 = x.to_bits() & 0x7FF0_0000_0000_0000u64
+    exp != 0x7FF0_0000_0000_0000u64
+}
+
+/// Appends a finite `f64` into `out` ensuring a decimal point or exponent is always present
+/// (e.g., `1.0` never prints as `1`), preserving shortest round-trip precision.
+pub fn push_f64_decimal(mut out: std.text.Builder, x: f64) {
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, x)
+    let has_dot_or_exp: bool = false
+    let n: u64 = tmp.len()
+    for i in 0u64..n {
+        let c: u8 = tmp.byte(i)
+        if c == '.' || c == 'e' || c == 'E' {
+            has_dot_or_exp = true
+            break
+        }
+    }
+    out.push_str(tmp)
+    if !has_dot_or_exp {
+        out.push_str(".0")
+    }
+}
+
+/// Appends `n` ASCII space bytes into `out` in chunks to avoid per-byte overhead.
+pub fn push_spaces(mut out: std.text.Builder, n: u64) {
+    let rem: u64 = n
+    while rem >= 16u64 {
+        out.push_str("                ")
+        rem -= 16u64
+    }
+    if rem >= 8u64 {
+        out.push_str("        ")
+        rem -= 8u64
+    }
+    if rem >= 4u64 {
+        out.push_str("    ")
+        rem -= 4u64
+    }
+    while rem > 0u64 {
+        out.push_byte(' ')
+        rem -= 1u64
+    }
+}
+
+/// Returns true iff `cp` is a valid Unicode scalar value (not a UTF-16 surrogate and `<= 0x10FFFF`).
+@inline
+pub fn is_valid_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFFu32 && (cp < 0xD800u32 || cp > 0xDFFFu32)
+}
+
+/// Decodes one validated UTF-8 scalar from `bytes` starting at `pos`.
+/// Fails with `InvalidUtf8` if truncated or malformed.
+@overflow(wrap)
+pub fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at(bytes, pos, .UnexpectedEof, "unexpected end of input while decoding UTF-8")
+    }
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 < 0xC2u8 {
+        fail Error.at(bytes, pos, .InvalidUtf8, "invalid UTF-8 lead byte")
+    }
+    if b0 < 0xE0u8 {
+        if pos + 2u64 > n {
+            fail Error.at(bytes, pos, .InvalidUtf8, "truncated 2-byte UTF-8 sequence")
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            fail Error.at(bytes, pos, .InvalidUtf8, "invalid UTF-8 continuation byte")
+        }
+        let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+        return (cp, 2u64)
+    }
+    if b0 < 0xF0u8 {
+        if pos + 3u64 > n {
+            fail Error.at(bytes, pos, .InvalidUtf8, "truncated 3-byte UTF-8 sequence")
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let lo: u8 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+        let hi: u8 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+        if b1 < lo || b1 > hi || (b2 & 0xC0u8) != 0x80u8 {
+            fail Error.at(bytes, pos, .InvalidUtf8, "invalid 3-byte UTF-8 sequence")
+        }
+        let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32)
+            | ((b1.to_u32() & 0x3Fu32) << 6u32)
+            | (b2.to_u32() & 0x3Fu32)
+        return (cp, 3u64)
+    }
+    if b0 <= 0xF4u8 {
+        if pos + 4u64 > n {
+            fail Error.at(bytes, pos, .InvalidUtf8, "truncated 4-byte UTF-8 sequence")
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        let lo: u8 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+        let hi: u8 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+        if b1 < lo || b1 > hi || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            fail Error.at(bytes, pos, .InvalidUtf8, "invalid 4-byte UTF-8 sequence")
+        }
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32)
+        return (cp, 4u64)
+    }
+    fail Error.at(bytes, pos, .InvalidUtf8, "invalid UTF-8 byte")
+}
+
+/// Parses exactly 4 ASCII hex digits starting at `pos`, returning the 16-bit value.
+pub fn parse_hex4(bytes: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4u64 > bytes.len() {
+        fail Error.at(bytes, pos, .InvalidUnicodeEscape, "truncated 4-digit hex escape")
+    }
+    let d0: u8 = hex_val(bytes[pos])
+    let d1: u8 = hex_val(bytes[pos + 1u64])
+    let d2: u8 = hex_val(bytes[pos + 2u64])
+    let d3: u8 = hex_val(bytes[pos + 3u64])
+    if d0 >= 16u8 || d1 >= 16u8 || d2 >= 16u8 || d3 >= 16u8 {
+        fail Error.at(bytes, pos, .InvalidUnicodeEscape, "invalid hex digit in \\uXXXX escape")
+    }
+    (d0.to_u32() << 12u32) | (d1.to_u32() << 8u32) | (d2.to_u32() << 4u32) | d3.to_u32()
+}
+
+/// Parses exactly 8 ASCII hex digits starting at `pos`, returning the 32-bit value.
+pub fn parse_hex8(bytes: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 8u64 > bytes.len() {
+        fail Error.at(bytes, pos, .InvalidUnicodeEscape, "truncated 8-digit hex escape")
+    }
+    let hi: u32 = parse_hex4(bytes, pos)?
+    let lo: u32 = parse_hex4(bytes, pos + 4u64)?
+    (hi << 16u32) | lo
+}
+
+/// Converts a validated UTF-8 slice into an owned `str`, mapping `std.Malformed` to `Error`.
+@inline
+pub fn slice_to_str(bytes: [u8], start: u64, end: u64) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { at } => fail Error.at(bytes, start + at, .InvalidUtf8, "invalid UTF-8 sequence"),
+    }
+}
+
+/// Compares `bytes[start..end]` with an ASCII literal `lit` without allocating.
+@inline
+pub fn slice_eq_str(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let n: u64 = end - start
+    if n != lit.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if bytes[start + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compares `bytes[start..end]` case-insensitively with an ASCII lowercase literal `lit`.
+@inline
+pub fn slice_eq_ascii_lower(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let n: u64 = end - start
+    if n != lit.len() {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = bytes[start + i]
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lower != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}

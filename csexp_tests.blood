@@ -1,0 +1,167 @@
+/// Comprehensive Rivest Canonical S-Expressions (`csexp`) test suite:
+/// canonical binary, display hints, transport `{Base64}`, advanced human-readable format,
+/// error diagnostics, and `@budget(max_heap_allocs: 0)` zero-allocation proofs for `csexp_validate`.
+namespace sexpr_edn
+
+test "csexp: canonical atoms, binary payloads, lists, and display hints" {
+    // Empty atom `0:`
+    let empty_atom: Csexp = csexp_parse("0:")?
+    assert empty_atom == Csexp.atom([])
+    assert std.bytes.eq(csexp_encode(empty_atom).view_of(), "0:")
+
+    // Classic Rivest examples
+    let snark: Csexp = csexp_parse("(5:snark3:was4:here)")?
+    assert snark == Csexp.list([Csexp.atom_str("snark"), Csexp.atom_str("was"), Csexp.atom_str("here")])
+    assert std.bytes.eq(csexp_encode(snark).view_of(), "(5:snark3:was4:here)")
+    assert csexp_encoded_len(snark) == 20u64
+
+    // Empty list `()`
+    let empty_list: Csexp = csexp_parse("()")?
+    assert empty_list == Csexp.list([])
+    assert std.bytes.eq(csexp_encode(empty_list).view_of(), "()")
+
+    // Arbitrary binary bytes (including NUL, 0xFF, parens, brackets)
+    let raw_payload: Vec<u8> = [0u8, 0xFFu8, '(', ')', '[', ']', ':']
+    let bin_atom: Csexp = Csexp.atom(move raw_payload)
+    let encoded_bin: Vec<u8> = csexp_encode(bin_atom)
+    assert encoded_bin.len() == csexp_encoded_len(bin_atom)
+    csexp_validate(encoded_bin.view_of())?
+    assert csexp_parse(encoded_bin.view_of())? == bin_atom
+
+    // Display hint `[9:image/gif]5:12345`
+    let hinted: Csexp = csexp_parse("[9:image/gif]5:12345")?
+    assert hinted == Csexp.atom_str_with_hint("image/gif", "12345")
+    assert std.bytes.eq(csexp_encode(hinted).view_of(), "[9:image/gif]5:12345")
+    assert hinted.to_str() == .Some("12345")
+    if hinted.display_hint() is .Some(h) {
+        assert std.bytes.eq(h, "image/gif")
+    } else {
+        assert false
+    }
+
+    // Nested SPKI-style expression with display hint
+    let spki: str = "(3:rsa(1:n4:ABCD)(1:e[10:text/plain]3:655))"
+    csexp_validate(spki)?
+    let parsed_spki: Csexp = csexp_parse(spki)?
+    assert std.bytes.eq(csexp_encode(parsed_spki).view_of(), spki)
+}
+
+test "csexp: parse_all with concatenated expressions" {
+    let stream: str = "(1:a)(2:bb)3:ccc[1:h]2:ok"
+    assert csexp_validate_all(stream, DEFAULT_MAX_DEPTH)? == 4u64
+    let items: Vec<Csexp> = csexp_parse_all(stream)?
+    assert items.len() == 4u64
+    assert items[0u64] == Csexp.list([Csexp.atom_str("a")])
+    assert items[1u64] == Csexp.list([Csexp.atom_str("bb")])
+    assert items[2u64] == Csexp.atom_str("ccc")
+    assert items[3u64] == Csexp.atom_str_with_hint("h", "ok")
+}
+
+test "csexp: transport {Base64} roundtrip and whitespace tolerance" {
+    let expr: Csexp = csexp_parse("(3:abc[4:mime]2:hi)")?
+    let transport: str = csexp_encode_transport(expr)
+    assert transport.starts_with("{")
+    assert transport.ends_with("}")
+    assert csexp_decode_transport(transport)? == expr
+
+    // Known Rivest vector: `(3:abc)` -> canonical `(3:abc)` -> base64 `KDM6YWJjKQ==`
+    let abc: Csexp = csexp_parse("(3:abc)")?
+    assert csexp_encode_transport(abc) == "{KDM6YWJjKQ==}"
+    assert csexp_decode_transport("  { KDM6\n\tYWJj\r\nKQ== }  ")? == abc
+
+    // Invalid transport forms
+    let bad_t: [str; 5] = ["KDM6YWJjKQ==", "{KDM6YWJjKQ==", "{!!!}", "{KDM6YWJjKQ==} extra", "{}"]
+    for s in bad_t {
+        let failed: bool = try { let _ = csexp_decode_transport(s)?; false } catch { Error { .. } => true }
+        assert failed
+    }
+}
+
+test "csexp: advanced human-readable format (tokens, quoted, hex, base64, transport, hints)" {
+    let adv: str = "(rsa-pkcs1 \"hello\\nworld\" #61 62 63# |YWJj| [image/gif]5\"12345\" {KDM6YWJjKQ==})"
+    let parsed: Csexp = csexp_parse_advanced(adv)?
+    let expected: Csexp = Csexp.list([
+        Csexp.atom_str("rsa-pkcs1"),
+        Csexp.atom_str("hello\nworld"),
+        Csexp.atom_str("abc"),
+        Csexp.atom_str("abc"),
+        Csexp.atom_str_with_hint("image/gif", "12345"),
+        Csexp.list([Csexp.atom_str("abc")]),
+    ])
+    assert parsed == expected
+
+    // Advanced printer roundtrips cleanly
+    let formatted: str = csexp_to_advanced_string(parsed)
+    assert csexp_parse_advanced(formatted)? == parsed
+
+    // Length prefix mismatch rejected
+    let mismatch: Option<ErrorKind> = try {
+        let _ = csexp_parse_advanced("4\"abc\"")?
+        .None
+    } catch { e => .Some(e.kind) }
+    assert mismatch == .Some(.InvalidCsexpLength)
+
+    // Advanced quoted string escapes: hex \x41, octal \101, line continuation
+    let esc_adv: Csexp = csexp_parse_advanced("\"\\x41\\102\\\nC\\t\\r\\n\\\"\\\\\"")?
+    assert esc_adv == Csexp.atom_str("ABC\t\r\n\"\\")
+}
+
+test "csexp: canonical error cases (leading zeros, truncated, nested hints, depth, trailing)" {
+    let cases: [(str, ErrorKind); 11] = [
+        ("", .UnexpectedEof),
+        ("00:", .InvalidCsexpLength),
+        ("01:a", .InvalidCsexpLength),
+        ("3abc", .InvalidCsexpLength),
+        ("5:abc", .UnexpectedEof),
+        ("(1:a", .UnclosedDelimiter),
+        (")", .UnexpectedByte),
+        ("(1:a)x", .TrailingData),
+        ("[1:a](1:b)", .InvalidCsexpDisplayHint),
+        ("[[1:a]1:b]1:c", .InvalidCsexpLength),
+        ("999999999999999999999999999:a", .NumberOverflow),
+    ]
+    for c in cases {
+        let val_err: Option<ErrorKind> = try { csexp_validate(c.0)?; .None } catch { e => .Some(e.kind) }
+        let par_err: Option<ErrorKind> = try { let _ = csexp_parse(c.0)?; .None } catch { e => .Some(e.kind) }
+        assert val_err == .Some(c.1)
+        assert par_err == .Some(c.1)
+        assert !csexp_is_valid(c.0)
+    }
+
+    // Max depth guard
+    let deep: std.text.Builder = std.text.Builder.with_capacity(260u64)
+    for _ in 0u64..129u64 { deep.push_byte('(') }
+    for _ in 0u64..129u64 { deep.push_byte(')') }
+    let deep_s: str = deep.finish()
+    let d_val: Option<ErrorKind> = try { csexp_validate(deep_s)?; .None } catch { e => .Some(e.kind) }
+    let d_par: Option<ErrorKind> = try { let _ = csexp_parse(deep_s)?; .None } catch { e => .Some(e.kind) }
+    assert d_val == .Some(.MaxDepthExceeded)
+    assert d_par == .Some(.MaxDepthExceeded)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_csexp_validate_hot_path() -> bool fails { Error } {
+    let valid1: [u8] = "(5:snark3:was4:here)"
+    let valid2: [u8] = "(3:rsa(1:n4:ABCD)(1:e[10:text/plain]3:655)(0:()))"
+    let valid_stream: [u8] = "(1:a)(2:bb)0:[1:h]2:ok"
+    let invalid_lead_zero: [u8] = "01:a"
+    let invalid_trunc: [u8] = "(5:abc)"
+    let invalid_hint: [u8] = "[1:h](1:x)"
+
+    csexp_validate(valid1)?
+    csexp_validate(valid2)?
+    csexp_validate_with_depth(valid2, 16u64)?
+    let count: u64 = csexp_validate_all(valid_stream, DEFAULT_MAX_DEPTH)?
+
+    let ok1: bool = csexp_is_valid(valid1)
+    let ok2: bool = csexp_is_valid(valid2)
+    let bad1: bool = !csexp_is_valid(invalid_lead_zero)
+    let bad2: bool = !csexp_is_valid(invalid_trunc)
+    let bad3: bool = !csexp_is_valid(invalid_hint)
+
+    count == 4u64 && ok1 && ok2 && bad1 && bad2 && bad3
+}
+
+test "csexp: csexp_validate performs 0 heap allocations under @budget(max_heap_allocs: 0)" {
+    assert zero_alloc_csexp_validate_hot_path()?
+}

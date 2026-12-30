@@ -1,0 +1,317 @@
+/// `std.Tape` property-based roundtrip, differential (`csexp_validate` vs `csexp_parse`),
+/// and arbitrary-bytes fuzz resilience tests covering S-Expressions, Rivest `csexp`, and Clojure EDN.
+namespace sexpr_edn
+
+priv fn gen_text(mut t: std.Tape) -> str {
+    let len: u64 = t.pick(12u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 2u64)
+    for _ in 0u64..len {
+        let p: u64 = t.pick(14u64)
+        if p < 5u64 {
+            b.push_byte('a' + p.to_u8())
+        } else if p == 5u64 {
+            b.push_byte('"')
+        } else if p == 6u64 {
+            b.push_byte('\\')
+        } else if p == 7u64 {
+            b.push_byte('\n')
+        } else if p == 8u64 {
+            b.push_byte('\t')
+        } else if p == 9u64 {
+            b.push_byte('\r')
+        } else if p == 10u64 {
+            b.push_byte('|')
+        } else if p == 11u64 {
+            b.push_byte(' ')
+        } else if p == 12u64 {
+            b.push_str("λ")
+        } else {
+            b.push_str("😀")
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn gen_ident(mut t: std.Tape) -> str {
+    let pick: u64 = t.pick(10u64)
+    if pick == 0u64 { return "alpha" }
+    if pick == 1u64 { return "foo-bar" }
+    if pick == 2u64 { return "item_2" }
+    if pick == 3u64 { return "plus+" }
+    if pick == 4u64 { return "pred?" }
+    if pick == 5u64 { return "bang!" }
+    if pick == 6u64 { return "λ-fn" }
+    if pick == 7u64 { return "kebab-key" }
+    if pick == 8u64 { return "+" }
+    "*"
+}
+
+// --- SExpr generator & roundtrip property ---
+
+priv fn gen_sexpr(mut t: std.Tape, depth: u64) -> SExpr {
+    let tag: u64 = if depth == 0u64 { t.pick(10u64) } else { t.pick(13u64) }
+    if tag == 0u64 { return .Nil }
+    if tag == 1u64 { return .Null }
+    if tag == 2u64 { return .Bool(t.pick(2u64) == 1u64) }
+    if tag == 3u64 {
+        let pick: u64 = t.pick(5u64)
+        if pick == 0u64 { return .Int(0i64) }
+        if pick == 1u64 { return .Int(42i64) }
+        if pick == 2u64 { return .Int(-999i64) }
+        if pick == 3u64 { return .Int(std.i64.MIN) }
+        return .UInt(std.u64.MAX)
+    }
+    if tag == 4u64 {
+        let pick: u64 = t.pick(4u64)
+        if pick == 0u64 { return .Float(0.25) }
+        if pick == 1u64 { return .Float(-123.5) }
+        if pick == 2u64 { return .Float(std.f64.from_bits(0x7FF0_0000_0000_0000u64)) }
+        return .Float(std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+    }
+    if tag == 5u64 {
+        let pick: u64 = t.pick(5u64)
+        if pick == 0u64 { return .Char(0x61u32) }
+        if pick == 1u64 { return .Char(0x0Au32) }
+        if pick == 2u64 { return .Char(0x20u32) }
+        if pick == 3u64 { return .Char(0x03BBu32) }
+        return .Char(0x1F600u32)
+    }
+    if tag == 6u64 { return .String(gen_text(mut t)) }
+    if tag == 7u64 {
+        if t.pick(3u64) == 0u64 { return .Symbol(gen_text(mut t)) }
+        return .Symbol(gen_ident(mut t))
+    }
+    if tag == 8u64 { return .Keyword(gen_ident(mut t)) }
+    if tag == 9u64 {
+        let n: u64 = t.pick(6u64)
+        let bs: Vec<u8> = Vec.with_capacity<u8>(n)
+        for _ in 0u64..n { bs.push(t.pick(256u64).to_u8()) }
+        return .Bytes(move bs)
+    }
+    if tag == 10u64 {
+        let n: u64 = t.pick(4u64) + 1u64
+        let xs: Vec<SExpr> = Vec.with_capacity<SExpr>(n)
+        for _ in 0u64..n { xs.push(gen_sexpr(mut t, depth - 1u64)) }
+        return SExpr.list(move xs)
+    }
+    if tag == 11u64 {
+        let n: u64 = t.pick(3u64) + 1u64
+        let xs: Vec<SExpr> = Vec.with_capacity<SExpr>(n)
+        for _ in 0u64..n { xs.push(gen_sexpr(mut t, depth - 1u64)) }
+        let tail: SExpr = gen_sexpr(mut t, depth - 1u64)
+        return SExpr.dotted_list(move xs, move tail)
+    }
+    let n: u64 = t.pick(4u64)
+    let xs: Vec<SExpr> = Vec.with_capacity<SExpr>(n)
+    for _ in 0u64..n { xs.push(gen_sexpr(mut t, depth - 1u64)) }
+    .Vector(move xs)
+}
+
+test "property: SExpr roundtrips through compact and pretty R7RS printer" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let v: SExpr = gen_sexpr(mut t, 3u64)
+        let compact: str = to_sexpr_string(v)
+        assert parse_sexpr(compact)? == v
+        let pretty: str = to_sexpr_pretty(v)
+        assert parse_sexpr(pretty)? == v
+    }
+}
+
+// --- Csexp generator, roundtrip & differential validation property ---
+
+priv fn gen_raw_bytes(mut t: std.Tape) -> Vec<u8> {
+    let n: u64 = t.pick(10u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        let p: u64 = t.pick(8u64)
+        if p < 4u64 {
+            out.push('a' + p.to_u8())
+        } else if p == 4u64 {
+            out.push(0u8)
+        } else if p == 5u64 {
+            out.push(0xFFu8)
+        } else if p == 6u64 {
+            out.push('(')
+        } else {
+            out.push(t.pick(256u64).to_u8())
+        }
+    }
+    out
+}
+
+priv fn gen_csexp(mut t: std.Tape, depth: u64) -> Csexp {
+    if depth == 0u64 || t.pick(2u64) == 0u64 {
+        let data: Vec<u8> = gen_raw_bytes(mut t)
+        if t.pick(3u64) == 0u64 {
+            let hint: Vec<u8> = gen_raw_bytes(mut t)
+            return Csexp.atom_with_hint(move hint, move data)
+        }
+        return Csexp.atom(move data)
+    }
+    let n: u64 = t.pick(5u64)
+    let items: Vec<Csexp> = Vec.with_capacity<Csexp>(n)
+    for _ in 0u64..n {
+        items.push(gen_csexp(mut t, depth - 1u64))
+    }
+    Csexp.list(move items)
+}
+
+test "property: Csexp roundtrips through canonical, validate, transport, and advanced" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let v: Csexp = gen_csexp(mut t, 3u64)
+        let encoded: Vec<u8> = csexp_encode(v)
+        assert encoded.len() == csexp_encoded_len(v)
+        assert csexp_is_valid(encoded.view_of())
+        csexp_validate(encoded.view_of())?
+        assert csexp_parse(encoded.view_of())? == v
+
+        let transport: str = csexp_encode_transport(v)
+        assert csexp_decode_transport(transport)? == v
+
+        let adv: str = csexp_to_advanced_string(v)
+        assert csexp_parse_advanced(adv)? == v
+    }
+}
+
+// --- EDN generator & roundtrip + JSON bridge property ---
+
+priv fn gen_edn(mut t: std.Tape, depth: u64) -> Edn {
+    let tag: u64 = if depth == 0u64 { t.pick(10u64) } else { t.pick(15u64) }
+    if tag == 0u64 { return .Nil }
+    if tag == 1u64 { return .Bool(t.pick(2u64) == 1u64) }
+    if tag == 2u64 {
+        let p: u64 = t.pick(4u64)
+        if p == 0u64 { return .Int(0i64) }
+        if p == 1u64 { return .Int(12345i64) }
+        if p == 2u64 { return .Int(-98765i64) }
+        return .Int(std.i64.MIN)
+    }
+    if tag == 3u64 { return .BigInt("123456789012345678901234567890") }
+    if tag == 4u64 {
+        let p: u64 = t.pick(3u64)
+        if p == 0u64 { return .Float(0.5) }
+        if p == 1u64 { return .Float(-42.125) }
+        return .Float(1.25e-5)
+    }
+    if tag == 5u64 { return .BigDecimal("99.95") }
+    if tag == 6u64 {
+        let p: u64 = t.pick(5u64)
+        if p == 0u64 { return .Char(0x61u32) }
+        if p == 1u64 { return .Char(0x0Au32) }
+        if p == 2u64 { return .Char(0x20u32) }
+        if p == 3u64 { return .Char(0x09u32) }
+        return .Char(0x03BBu32)
+    }
+    if tag == 7u64 { return .String(gen_text(mut t)) }
+    if tag == 8u64 {
+        if t.pick(2u64) == 0u64 { return Edn.symbol(gen_ident(mut t)) }
+        return Edn.symbol_ns("my.ns", gen_ident(mut t))
+    }
+    if tag == 9u64 {
+        if t.pick(2u64) == 0u64 { return Edn.keyword(gen_ident(mut t)) }
+        return Edn.keyword_ns("app.v1", gen_ident(mut t))
+    }
+    if tag == 10u64 {
+        let n: u64 = t.pick(4u64)
+        let xs: Vec<Edn> = Vec.with_capacity<Edn>(n)
+        for _ in 0u64..n { xs.push(gen_edn(mut t, depth - 1u64)) }
+        return .List(move xs)
+    }
+    if tag == 11u64 {
+        let n: u64 = t.pick(4u64)
+        let xs: Vec<Edn> = Vec.with_capacity<Edn>(n)
+        for _ in 0u64..n { xs.push(gen_edn(mut t, depth - 1u64)) }
+        return .Vector(move xs)
+    }
+    if tag == 12u64 {
+        // Generate map with distinct keys
+        let n: u64 = t.pick(4u64)
+        let entries: Vec<(Edn, Edn)> = Vec.with_capacity<(Edn, Edn)>(n)
+        for i in 0u64..n {
+            let kb: std.text.Builder = std.text.Builder.with_capacity(8u64)
+            kb.push_byte('k')
+            kb.push_u64(i)
+            let k: Edn = .Keyword(.None, kb.finish())
+            let v: Edn = gen_edn(mut t, depth - 1u64)
+            entries.push((move k, move v))
+        }
+        return .Map(move entries)
+    }
+    if tag == 13u64 {
+        // Generate set with distinct elements
+        let n: u64 = t.pick(4u64)
+        let xs: Vec<Edn> = Vec.with_capacity<Edn>(n)
+        for i in 0u64..n {
+            xs.push(.Int(i.to_i64()))
+        }
+        return .Set(move xs)
+    }
+    let tag_name: str = if t.pick(2u64) == 0u64 { "myapp/Item" } else { "inst" }
+    let inner: Edn = if tag_name == "inst" { .String("2026-12-30T00:00:00Z") } else { gen_edn(mut t, depth - 1u64) }
+    .Tagged(tag_name, move inner)
+}
+
+test "property: Edn roundtrips through compact, pretty, and edn_to_json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let v: Edn = gen_edn(mut t, 3u64)
+        let compact: str = to_edn_string(v)
+        assert parse_edn(compact)? == v
+        let pretty: str = to_edn_pretty(v)
+        assert parse_edn(pretty)? == v
+        let json_str: str = edn_to_json(v)?
+        let _ = std.json.Value.parse(json_str)?
+    }
+}
+
+// --- Arbitrary-bytes fuzz resilience & differential oracle ---
+
+test "property: arbitrary bytes never trap in sexpr, csexp, or edn and csexp_validate agrees with csexp_parse" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8] = "()[]{}:;\"\\#|,_.'`,0123456789abcdefxX+- \n\t"
+    let alen: u64 = alphabet.len()
+    for _ in 0u64..48u64 {
+        let len: u64 = t.pick(40u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _ in 0u64..len {
+            let pick: u64 = t.pick(alen + 2u64)
+            if pick < alen {
+                buf.push(alphabet[pick])
+            } else {
+                buf.push(t.pick(256u64).to_u8())
+            }
+        }
+        let slice: [u8] = buf.view_of()
+
+        // Differential oracle: csexp_validate must match csexp_parse on every byte sequence
+        let ok_cs_val: bool = csexp_is_valid(slice)
+        let ok_cs_parse: bool = try {
+            let parsed: Csexp = csexp_parse(slice)?
+            assert std.bytes.eq(csexp_encode(parsed).view_of(), slice)
+            true
+        } catch {
+            Error { .. } => false,
+        }
+        assert ok_cs_val == ok_cs_parse
+
+        // SExpr fuzz resilience (must return cleanly or Error, never trap)
+        let _ = try {
+            let sx: SExpr = parse_sexpr_bytes_with(slice, SExprOptions.r7rs())?
+            let _ = to_sexpr_string(sx)
+            true
+        } catch {
+            Error { .. } => false,
+        }
+
+        // EDN fuzz resilience (must return cleanly or Error, never trap)
+        let _ = try {
+            let ev: Edn = parse_edn_bytes_with(slice, EdnOptions.strict())?
+            let _ = to_edn_string(ev)
+            true
+        } catch {
+            Error { .. } => false,
+        }
+    }
+}

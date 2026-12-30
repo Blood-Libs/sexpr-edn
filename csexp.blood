@@ -1,0 +1,904 @@
+/// Rivest Canonical S-Expressions (`csexp`, draft-rivest-sexp-00 / SPKI / GnuPG):
+/// - Binary canonical format: `<len>:<bytes>`, `(elem1elem2...)`, `[display-hint]<len>:<bytes>`
+/// - Transport format: `{<Base64>}`
+/// - Advanced human-readable format: tokens, quoted strings, `#hex#`, `|base64|`, `{transport}`, `[hint]`
+/// - Zero-allocation validator (`csexp_validate`, `csexp_validate_all`, `csexp_is_valid`)
+///   verified under `@budget(max_heap_allocs: 0)`.
+namespace sexpr_edn
+
+/// A Rivest Canonical S-Expression: either an octet string with an optional display hint,
+/// or an ordered list of S-expressions.
+pub enum Csexp {
+    Atom {
+        pub display: Option<Vec<u8>>,
+        pub data: Vec<u8>,
+    },
+    List(Vec<Csexp>),
+}
+
+impl std.Eq for Csexp {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Atom { display: da, data: ba }, .Atom { display: db, data: bb }) => {
+                if !std.bytes.eq(ba.view_of(), bb.view_of()) {
+                    return false
+                }
+                match (da, db) {
+                    (.None, .None) => true,
+                    (.Some(ha), .Some(hb)) => std.bytes.eq(ha.view_of(), hb.view_of()),
+                    _ => false,
+                }
+            },
+            (.List(xa), .List(xb)) => {
+                let na: u64 = xa.len()
+                if na != xb.len() {
+                    return false
+                }
+                for i in 0u64..na {
+                    if xa[i] != xb[i] {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
+impl std.Hash for Csexp {
+    @overflow(wrap)
+    fn hash(x: Self) -> u64 {
+        match x {
+            .Atom { display, data } => {
+                let h: u64 = 0x517cc1b727220a95u64
+                if display is .Some(d) {
+                    h = (h ^ 1u64).wrapping_mul(std.hash.FNV_PRIME)
+                    h = (h ^ std.hash.fnv1a(d.view_of())).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                (h ^ std.hash.fnv1a(data.view_of())).wrapping_mul(std.hash.FNV_PRIME)
+            },
+            .List(items) => {
+                let h: u64 = 0x9e3779b97f4a7c15u64 ^ items.len()
+                for item in items {
+                    h = (h ^ std.Hash.hash(item)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+        }
+    }
+}
+
+impl std.Show for Csexp {
+    fn show(x: Self, mut s: str) {
+        s.push(csexp_to_advanced_string(x))
+    }
+}
+
+// --- Constructors & Accessors ---
+
+@inline
+pub fn Csexp.atom(move data: Vec<u8>) -> Csexp {
+    .Atom { display: .None, data: move data }
+}
+
+@inline
+pub fn Csexp.atom_slice(data: [u8]) -> Csexp {
+    .Atom { display: .None, data: data.to_vec() }
+}
+
+@inline
+pub fn Csexp.atom_str(s: str) -> Csexp {
+    .Atom { display: .None, data: std.bytes.of_str(s) }
+}
+
+@inline
+pub fn Csexp.atom_with_hint(move display: Vec<u8>, move data: Vec<u8>) -> Csexp {
+    .Atom { display: .Some(move display), data: move data }
+}
+
+@inline
+pub fn Csexp.atom_str_with_hint(display: str, data: str) -> Csexp {
+    .Atom { display: .Some(std.bytes.of_str(display)), data: std.bytes.of_str(data) }
+}
+
+@inline
+pub fn Csexp.list(move items: Vec<Csexp>) -> Csexp {
+    .List(move items)
+}
+
+@inline
+pub fn Csexp.is_atom(x: Csexp) -> bool {
+    x is .Atom { .. }
+}
+
+@inline
+pub fn Csexp.is_list(x: Csexp) -> bool {
+    x is .List(_)
+}
+
+/// Returns the atom's raw bytes if this is an `Atom`, or `.None` for a `List`.
+@inline
+pub fn Csexp.as_bytes(x: Csexp) -> Option<[u8]> from { x } {
+    match x {
+        .Atom { data, .. } => .Some(data.view_of()),
+        .List(_) => .None,
+    }
+}
+
+/// Returns the atom's optional display hint bytes, or `.None`.
+@inline
+pub fn Csexp.display_hint(x: Csexp) -> Option<[u8]> from { x } {
+    match x {
+        .Atom { display, .. } => match display {
+            .Some(d) => .Some(d.view_of()),
+            .None => .None,
+        },
+        .List(_) => .None,
+    }
+}
+
+/// Returns the atom's payload as an owned UTF-8 `str` if this is an `Atom` with valid UTF-8.
+pub fn Csexp.to_str(x: Csexp) -> Option<str> {
+    match x {
+        .Atom { data, .. } => try {
+            .Some(std.text.from_utf8_slice(data.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        },
+        .List(_) => .None,
+    }
+}
+
+// --- Zero-Allocation Canonical Validator (`@budget(max_heap_allocs: 0)` compatible) ---
+
+/// Parses a Rivest canonical decimal length prefix `<len>:` with zero heap allocations.
+/// Rejects leading zeros (`00:`, `01:`), missing colons, and `u64` overflow.
+@inline
+priv fn csexp_read_len_zero_alloc(bytes: [u8], mut pos: u64) -> u64 fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at_byte(pos, .UnexpectedEof)
+    }
+    let b0: u8 = bytes[pos]
+    if b0 < '0' || b0 > '9' {
+        fail Error.at_byte(pos, .InvalidCsexpLength)
+    }
+    if b0 == '0' {
+        pos += 1u64
+        if pos >= n || bytes[pos] != ':' {
+            fail Error.at_byte(pos, .InvalidCsexpLength)
+        }
+        pos += 1u64
+        return 0u64
+    }
+    let val: u64 = (b0 - '0').to_u64()
+    pos += 1u64
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == ':' {
+            pos += 1u64
+            return val
+        }
+        if b < '0' || b > '9' {
+            fail Error.at_byte(pos, .InvalidCsexpLength)
+        }
+        let d: u64 = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            fail Error.at_byte(pos, .NumberOverflow)
+        }
+        val = val * 10u64 + d
+        pos += 1u64
+    }
+    fail Error.at_byte(pos, .InvalidCsexpLength)
+}
+
+/// Skips one Rivest canonical simple-string `<len>:<bytes>` with zero heap allocations.
+@inline
+priv fn csexp_skip_simple_string(bytes: [u8], mut pos: u64) -> () fails { Error } {
+    let len: u64 = csexp_read_len_zero_alloc(bytes, mut pos)?
+    if bytes.len() - pos < len {
+        fail Error.at_byte(bytes.len(), .UnexpectedEof)
+    }
+    pos += len
+}
+
+/// Skips one Rivest canonical atom (with optional `[display-hint]`) with zero heap allocations.
+@inline
+priv fn csexp_skip_atom(bytes: [u8], mut pos: u64) -> () fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at_byte(pos, .UnexpectedEof)
+    }
+    if bytes[pos] == '[' {
+        pos += 1u64
+        csexp_skip_simple_string(bytes, mut pos)?
+        if pos >= n || bytes[pos] != ']' {
+            fail Error.at_byte(pos, .InvalidCsexpDisplayHint)
+        }
+        pos += 1u64
+        if pos >= n || !is_csexp_digit(bytes[pos]) {
+            fail Error.at_byte(pos, .InvalidCsexpDisplayHint)
+        }
+        csexp_skip_simple_string(bytes, mut pos)?
+        return ()
+    }
+    if is_csexp_digit(bytes[pos]) {
+        csexp_skip_simple_string(bytes, mut pos)?
+        return ()
+    }
+    fail Error.at_byte(pos, .UnexpectedByte)
+}
+
+/// Iteratively validates one canonical S-expression starting at `pos` with O(1) stack and 0 heap allocations.
+priv fn csexp_validate_one(bytes: [u8], mut pos: u64, max_depth: u64) -> () fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at_byte(pos, .UnexpectedEof)
+    }
+    if bytes[pos] != '(' {
+        csexp_skip_atom(bytes, mut pos)?
+        return ()
+    }
+    pos += 1u64
+    let depth: u64 = 1u64
+    if depth > max_depth {
+        fail Error.at_byte(pos - 1u64, .MaxDepthExceeded)
+    }
+    while depth > 0u64 {
+        if pos >= n {
+            fail Error.at_byte(pos, .UnclosedDelimiter)
+        }
+        let b: u8 = bytes[pos]
+        if b == ')' {
+            pos += 1u64
+            depth -= 1u64
+        } else if b == '(' {
+            pos += 1u64
+            depth += 1u64
+            if depth > max_depth {
+                fail Error.at_byte(pos - 1u64, .MaxDepthExceeded)
+            }
+        } else if b == '[' || is_csexp_digit(b) {
+            csexp_skip_atom(bytes, mut pos)?
+        } else {
+            fail Error.at_byte(pos, .UnexpectedByte)
+        }
+    }
+}
+
+/// Validates that `bytes` contains exactly one Rivest Canonical S-Expression with nesting
+/// depth `<= max_depth`. Performs **zero heap allocations** (verified under `@budget(max_heap_allocs: 0)`).
+pub fn csexp_validate_with_depth(bytes: [u8], max_depth: u64) -> () fails { Error } {
+    let pos: u64 = 0u64
+    csexp_validate_one(bytes, mut pos, max_depth)?
+    if pos != bytes.len() {
+        fail Error.at_byte(pos, .TrailingData)
+    }
+}
+
+/// Validates that `bytes` contains exactly one Rivest Canonical S-Expression (`max_depth = 128`).
+/// Performs **zero heap allocations** (verified under `@budget(max_heap_allocs: 0)`).
+pub fn csexp_validate(bytes: [u8]) -> () fails { Error } {
+    csexp_validate_with_depth(bytes, DEFAULT_MAX_DEPTH)?
+}
+
+/// Validates a sequence of zero or more concatenated Rivest Canonical S-Expressions
+/// with zero heap allocations, returning the number of top-level expressions validated.
+pub fn csexp_validate_all(bytes: [u8], max_depth: u64) -> u64 fails { Error } {
+    let pos: u64 = 0u64
+    let n: u64 = bytes.len()
+    let count: u64 = 0u64
+    while pos < n {
+        csexp_validate_one(bytes, mut pos, max_depth)?
+        count += 1u64
+    }
+    count
+}
+
+/// Returns `true` iff `bytes` is a single valid Rivest Canonical S-Expression (`max_depth = 128`).
+/// Performs **zero heap allocations**.
+pub fn csexp_is_valid(bytes: [u8]) -> bool {
+    try {
+        csexp_validate(bytes)?
+        true
+    } catch {
+        Error { .. } => false,
+    }
+}
+
+// --- Canonical Parser ---
+
+priv fn csexp_parse_simple_string(bytes: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    let len: u64 = csexp_read_len_zero_alloc(bytes, mut pos)?
+    if bytes.len() - pos < len {
+        fail Error.at_byte(bytes.len(), .UnexpectedEof)
+    }
+    let out: Vec<u8> = bytes[pos..pos + len].to_vec()
+    pos += len
+    out
+}
+
+priv fn csexp_parse_one(bytes: [u8], mut pos: u64, depth: u64, max_depth: u64) -> Csexp fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at_byte(pos, .UnexpectedEof)
+    }
+    let b: u8 = bytes[pos]
+    if b == '(' {
+        let next_depth: u64 = depth + 1u64
+        if next_depth > max_depth {
+            fail Error.at_byte(pos, .MaxDepthExceeded)
+        }
+        pos += 1u64
+        let items: Vec<Csexp> = Vec.new<Csexp>()
+        while pos < n && bytes[pos] != ')' {
+            items.push(csexp_parse_one(bytes, mut pos, next_depth, max_depth)?)
+        }
+        if pos >= n {
+            fail Error.at_byte(pos, .UnclosedDelimiter)
+        }
+        pos += 1u64
+        return .List(move items)
+    }
+    if b == '[' {
+        pos += 1u64
+        let hint: Vec<u8> = csexp_parse_simple_string(bytes, mut pos)?
+        if pos >= n || bytes[pos] != ']' {
+            fail Error.at_byte(pos, .InvalidCsexpDisplayHint)
+        }
+        pos += 1u64
+        if pos >= n || !is_csexp_digit(bytes[pos]) {
+            fail Error.at_byte(pos, .InvalidCsexpDisplayHint)
+        }
+        let data: Vec<u8> = csexp_parse_simple_string(bytes, mut pos)?
+        return .Atom { display: .Some(move hint), data: move data }
+    }
+    if is_csexp_digit(b) {
+        let data: Vec<u8> = csexp_parse_simple_string(bytes, mut pos)?
+        return .Atom { display: .None, data: move data }
+    }
+    fail Error.at_byte(pos, .UnexpectedByte)
+}
+
+/// Parses one Rivest Canonical S-Expression with custom `max_depth`.
+pub fn csexp_parse_with_depth(bytes: [u8], max_depth: u64) -> Csexp fails { Error } {
+    let pos: u64 = 0u64
+    let val: Csexp = csexp_parse_one(bytes, mut pos, 0u64, max_depth)?
+    if pos != bytes.len() {
+        fail Error.at_byte(pos, .TrailingData)
+    }
+    val
+}
+
+/// Parses one Rivest Canonical S-Expression (`max_depth = 128`).
+pub fn csexp_parse(bytes: [u8]) -> Csexp fails { Error } {
+    csexp_parse_with_depth(bytes, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses all concatenated Rivest Canonical S-Expressions from `bytes` (`max_depth = 128`).
+pub fn csexp_parse_all(bytes: [u8]) -> Vec<Csexp> fails { Error } {
+    csexp_parse_all_with_depth(bytes, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses all concatenated Rivest Canonical S-Expressions from `bytes` with custom `max_depth`.
+pub fn csexp_parse_all_with_depth(bytes: [u8], max_depth: u64) -> Vec<Csexp> fails { Error } {
+    let pos: u64 = 0u64
+    let n: u64 = bytes.len()
+    let out: Vec<Csexp> = Vec.new<Csexp>()
+    while pos < n {
+        out.push(csexp_parse_one(bytes, mut pos, 0u64, max_depth)?)
+    }
+    out
+}
+
+// --- Canonical Encoder (single pre-sized allocation) ---
+
+@inline
+priv fn decimal_digit_count(n: u64) -> u64 {
+    if n < 10u64 { return 1u64 }
+    if n < 100u64 { return 2u64 }
+    if n < 1000u64 { return 3u64 }
+    if n < 10000u64 { return 4u64 }
+    if n < 100000u64 { return 5u64 }
+    if n < 1000000u64 { return 6u64 }
+    if n < 10000000u64 { return 7u64 }
+    if n < 100000000u64 { return 8u64 }
+    let v: u64 = n
+    let c: u64 = 0u64
+    while v > 0u64 {
+        v = v / 10u64
+        c += 1u64
+    }
+    c
+}
+
+/// Computes the exact canonical byte length of `val` without allocating.
+pub fn csexp_encoded_len(val: Csexp) -> u64 {
+    match val {
+        .Atom { display, data } => {
+            let total: u64 = decimal_digit_count(data.len()) + 1u64 + data.len()
+            if display is .Some(d) {
+                total += 2u64 + decimal_digit_count(d.len()) + 1u64 + d.len()
+            }
+            total
+        },
+        .List(items) => {
+            let total: u64 = 2u64
+            for item in items {
+                total += csexp_encoded_len(item)
+            }
+            total
+        },
+    }
+}
+
+priv fn csexp_write_simple_string(data: [u8], mut out: Vec<u8>) {
+    let n: u64 = data.len()
+    out.push_u64(n)
+    out.push_byte(':')
+    out.push_bytes(data)
+}
+
+/// Appends the canonical binary encoding of `val` directly into `out`.
+pub fn csexp_encode_into(val: Csexp, mut out: Vec<u8>) {
+    match val {
+        .Atom { display, data } => {
+            if display is .Some(d) {
+                out.push_byte('[')
+                csexp_write_simple_string(d.view_of(), mut out)
+                out.push_byte(']')
+            }
+            csexp_write_simple_string(data.view_of(), mut out)
+        },
+        .List(items) => {
+            out.push_byte('(')
+            for item in items {
+                csexp_encode_into(item, mut out)
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Encodes `val` into Rivest Canonical binary format using a single pre-sized allocation.
+pub fn csexp_encode(val: Csexp) -> Vec<u8> {
+    let total: u64 = csexp_encoded_len(val)
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    csexp_encode_into(val, mut out)
+    out
+}
+
+// --- Transport Format `{<Base64>}` ---
+
+/// Encodes `val` into Rivest Transport format (`{<Base64>}`).
+pub fn csexp_encode_transport(val: Csexp) -> str {
+    let canonical: Vec<u8> = csexp_encode(val)
+    let b64_len: u64 = std.enc.base64_encoded_len(canonical.len(), .Standard)
+    let b: std.text.Builder = std.text.Builder.with_capacity(b64_len + 2u64)
+    b.push_byte('{')
+    let b64: str = std.enc.base64_str(canonical.view_of(), .Standard)
+    b.push_str(b64)
+    b.push_byte('}')
+    b.finish()
+}
+
+/// Decodes Rivest Base64 payload bytes (ignoring ASCII whitespace per draft-rivest-sexp-00 §6.3).
+priv fn csexp_decode_b64_inner(bytes: [u8], start: u64, end: u64) -> Vec<u8> fails { Error } {
+    let has_ws: bool = for i in start..end {
+        if is_csexp_ws(bytes[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_ws {
+        return try {
+            std.enc.base64_decode_vec(bytes[start..end], .Standard)?
+        } catch {
+            std.Malformed { at } => fail Error.at(bytes, start + at, .InvalidCsexpTransport, "invalid base64 in transport sexp"),
+        }
+    }
+    let clean: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if !is_csexp_ws(b) {
+            clean.push(b)
+        }
+    }
+    try {
+        std.enc.base64_decode_vec(clean.view_of(), .Standard)?
+    } catch {
+        std.Malformed { at } => fail Error.at(bytes, start + at, .InvalidCsexpTransport, "invalid base64 in transport sexp"),
+    }
+}
+
+/// Decodes a Rivest Transport S-Expression (`{<Base64>}`).
+pub fn csexp_decode_transport(s: str) -> Csexp fails { Error } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n && is_csexp_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= n || bytes[pos] != '{' {
+        fail Error.at(bytes, pos, .InvalidCsexpTransport, "expected '{' at start of transport sexp")
+    }
+    let close: u64 = std.bytes.find_byte(bytes, pos + 1u64, n, '}')
+    if close >= n {
+        fail Error.at(bytes, n, .InvalidCsexpTransport, "unclosed '{' in transport sexp")
+    }
+    let tail: u64 = close + 1u64
+    while tail < n && is_csexp_ws(bytes[tail]) {
+        tail += 1u64
+    }
+    if tail != n {
+        fail Error.at(bytes, tail, .TrailingData, "trailing data after transport sexp")
+    }
+    let raw: Vec<u8> = csexp_decode_b64_inner(bytes, pos + 1u64, close)?
+    csexp_parse(raw.view_of())?
+}
+
+// --- Advanced Format (Human-Readable Rivest S-Expressions) ---
+
+priv fn csexp_adv_skip_ws(bytes: [u8], mut pos: u64) {
+    let n: u64 = bytes.len()
+    while pos < n && is_csexp_ws(bytes[pos]) {
+        pos += 1u64
+    }
+}
+
+priv fn csexp_adv_parse_quoted(bytes: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    let n: u64 = bytes.len()
+    // Consume opening '"'
+    pos += 1u64
+    let first_stop: u64 = std.bytes.find_byte2(bytes, pos, n, '"', '\\')
+    if first_stop < n && bytes[first_stop] == '"' {
+        let out: Vec<u8> = bytes[pos..first_stop].to_vec()
+        pos = first_stop + 1u64
+        return out
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    while pos < n {
+        let stop: u64 = std.bytes.find_byte2(bytes, pos, n, '"', '\\')
+        if stop > pos {
+            out.push_bytes(bytes[pos..stop])
+        }
+        if stop >= n {
+            fail Error.at(bytes, n, .UnclosedString, "unterminated quoted string in advanced csexp")
+        }
+        if bytes[stop] == '"' {
+            pos = stop + 1u64
+            return out
+        }
+        // Handle Rivest escape after '\'
+        pos = stop + 1u64
+        if pos >= n {
+            fail Error.at(bytes, n, .UnclosedString, "truncated escape in advanced csexp")
+        }
+        let esc: u8 = bytes[pos]
+        pos += 1u64
+        if esc == 'b' {
+            out.push(0x08u8)
+        } else if esc == 't' {
+            out.push('\t')
+        } else if esc == 'v' {
+            out.push(0x0Bu8)
+        } else if esc == 'n' {
+            out.push('\n')
+        } else if esc == 'f' {
+            out.push(0x0Cu8)
+        } else if esc == 'r' {
+            out.push('\r')
+        } else if esc == '"' || esc == '\'' || esc == '\\' {
+            out.push(esc)
+        } else if esc == '\n' {
+            // Line continuation; consume optional '\r'
+            if pos < n && bytes[pos] == '\r' {
+                pos += 1u64
+            }
+        } else if esc == '\r' {
+            if pos < n && bytes[pos] == '\n' {
+                pos += 1u64
+            }
+        } else if esc == 'x' {
+            if pos + 2u64 > n {
+                fail Error.at(bytes, pos, .InvalidEscape, "truncated \\xHH escape in advanced csexp")
+            }
+            let hi: u8 = hex_val(bytes[pos])
+            let lo: u8 = hex_val(bytes[pos + 1u64])
+            if hi >= 16u8 || lo >= 16u8 {
+                fail Error.at(bytes, pos, .InvalidEscape, "invalid hex escape in advanced csexp")
+            }
+            out.push((hi << 4u8) | lo)
+            pos += 2u64
+        } else if esc >= '0' && esc <= '7' {
+            if pos + 2u64 > n {
+                fail Error.at(bytes, pos, .InvalidEscape, "truncated octal escape in advanced csexp")
+            }
+            let d1: u8 = bytes[pos]
+            let d2: u8 = bytes[pos + 1u64]
+            if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+                fail Error.at(bytes, pos, .InvalidEscape, "invalid octal escape in advanced csexp")
+            }
+            let v: u64 = ((esc - '0').to_u64() << 6u64) | ((d1 - '0').to_u64() << 3u64) | (d2 - '0').to_u64()
+            if v > 255u64 {
+                fail Error.at(bytes, pos - 1u64, .InvalidEscape, "octal escape out of byte range")
+            }
+            out.push(v.to_u8())
+            pos += 2u64
+        } else {
+            fail Error.at(bytes, pos - 1u64, .InvalidEscape, "unknown escape in advanced csexp")
+        }
+    }
+    fail Error.at(bytes, n, .UnclosedString, "unterminated quoted string in advanced csexp")
+}
+
+priv fn csexp_adv_parse_hex(bytes: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = pos
+    pos += 1u64
+    let close: u64 = std.bytes.find_byte(bytes, pos, n, '#')
+    if close >= n {
+        fail Error.at(bytes, start, .UnclosedDelimiter, "unterminated #hex# string in advanced csexp")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>((close - pos) / 2u64)
+    let have_hi: bool = false
+    let hi: u8 = 0u8
+    for i in pos..close {
+        let b: u8 = bytes[i]
+        if is_csexp_ws(b) {
+            continue
+        }
+        let v: u8 = hex_val(b)
+        if v >= 16u8 {
+            fail Error.at(bytes, i, .InvalidEscape, "invalid hex digit in #hex# string")
+        }
+        if !have_hi {
+            hi = v
+            have_hi = true
+        } else {
+            out.push((hi << 4u8) | v)
+            have_hi = false
+        }
+    }
+    if have_hi {
+        fail Error.at(bytes, close, .InvalidEscape, "odd number of hex digits in #hex# string")
+    }
+    pos = close + 1u64
+    out
+}
+
+priv fn csexp_adv_parse_b64_atom(bytes: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = pos
+    pos += 1u64
+    let close: u64 = std.bytes.find_byte(bytes, pos, n, '|')
+    if close >= n {
+        fail Error.at(bytes, start, .UnclosedDelimiter, "unterminated |base64| string in advanced csexp")
+    }
+    let decoded: Vec<u8> = csexp_decode_b64_inner(bytes, pos, close)?
+    pos = close + 1u64
+    decoded
+}
+
+priv fn csexp_adv_parse_simple_string(bytes: [u8], mut pos: u64) -> Vec<u8> fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at(bytes, pos, .UnexpectedEof, "expected simple string in advanced csexp")
+    }
+    let b: u8 = bytes[pos]
+    if b == '"' {
+        return csexp_adv_parse_quoted(bytes, mut pos)?
+    }
+    if b == '#' {
+        return csexp_adv_parse_hex(bytes, mut pos)?
+    }
+    if b == '|' {
+        return csexp_adv_parse_b64_atom(bytes, mut pos)?
+    }
+    if is_csexp_digit(b) {
+        // Could be `<len>:<verbatim>` or `<len>"..."` / `<len>#...#` / `<len>|...|`
+        let start_pos: u64 = pos
+        let len_val: u64 = 0u64
+        while pos < n && is_csexp_digit(bytes[pos]) {
+            let d: u64 = (bytes[pos] - '0').to_u64()
+            if len_val > (std.u64.MAX - d) / 10u64 {
+                fail Error.at(bytes, pos, .NumberOverflow, "length prefix overflow")
+            }
+            len_val = len_val * 10u64 + d
+            pos += 1u64
+        }
+        if pos >= n {
+            fail Error.at(bytes, pos, .InvalidCsexpLength, "expected ':' or string delimiter after length")
+        }
+        let next: u8 = bytes[pos]
+        if next == ':' {
+            // Canonical length rule: no leading zeros except single "0:"
+            if bytes[start_pos] == '0' && pos - start_pos > 1u64 {
+                fail Error.at(bytes, start_pos, .InvalidCsexpLength, "leading zero in verbatim length")
+            }
+            pos += 1u64
+            if n - pos < len_val {
+                fail Error.at(bytes, n, .UnexpectedEof, "truncated verbatim bytes")
+            }
+            let out: Vec<u8> = bytes[pos..pos + len_val].to_vec()
+            pos += len_val
+            return out
+        }
+        if next == '"' || next == '#' || next == '|' {
+            let out: Vec<u8> = csexp_adv_parse_simple_string(bytes, mut pos)?
+            if out.len() != len_val {
+                fail Error.at(bytes, start_pos, .InvalidCsexpLength, "declared length does not match decoded string length")
+            }
+            return out
+        }
+        fail Error.at(bytes, pos, .InvalidCsexpLength, "unexpected byte after numeric length prefix")
+    }
+    if is_csexp_token(b) {
+        let start: u64 = pos
+        while pos < n && is_csexp_token(bytes[pos]) {
+            pos += 1u64
+        }
+        return bytes[start..pos].to_vec()
+    }
+    fail Error.at(bytes, pos, .UnexpectedByte, "unexpected byte in advanced csexp simple string")
+}
+
+priv fn csexp_adv_parse_one(bytes: [u8], mut pos: u64, depth: u64, max_depth: u64) -> Csexp fails { Error } {
+    csexp_adv_skip_ws(bytes, mut pos)
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.at(bytes, pos, .UnexpectedEof, "unexpected end of input in advanced csexp")
+    }
+    let b: u8 = bytes[pos]
+    if b == '(' {
+        let next_depth: u64 = depth + 1u64
+        if next_depth > max_depth {
+            fail Error.at(bytes, pos, .MaxDepthExceeded, "max nesting depth exceeded")
+        }
+        pos += 1u64
+        let items: Vec<Csexp> = Vec.new<Csexp>()
+        while true {
+            csexp_adv_skip_ws(bytes, mut pos)
+            if pos >= n {
+                fail Error.at(bytes, n, .UnclosedDelimiter, "unclosed '(' in advanced csexp")
+            }
+            if bytes[pos] == ')' {
+                pos += 1u64
+                return .List(move items)
+            }
+            items.push(csexp_adv_parse_one(bytes, mut pos, next_depth, max_depth)?)
+        }
+        .List(move items)
+    } else if b == '{' {
+        let start: u64 = pos
+        let close: u64 = std.bytes.find_byte(bytes, pos + 1u64, n, '}')
+        if close >= n {
+            fail Error.at(bytes, start, .InvalidCsexpTransport, "unclosed '{' in advanced csexp")
+        }
+        let raw: Vec<u8> = csexp_decode_b64_inner(bytes, pos + 1u64, close)?
+        pos = close + 1u64
+        csexp_parse_with_depth(raw.view_of(), max_depth)?
+    } else if b == '[' {
+        pos += 1u64
+        csexp_adv_skip_ws(bytes, mut pos)
+        let hint: Vec<u8> = csexp_adv_parse_simple_string(bytes, mut pos)?
+        csexp_adv_skip_ws(bytes, mut pos)
+        if pos >= n || bytes[pos] != ']' {
+            fail Error.at(bytes, pos, .InvalidCsexpDisplayHint, "expected ']' closing display hint")
+        }
+        pos += 1u64
+        csexp_adv_skip_ws(bytes, mut pos)
+        let data: Vec<u8> = csexp_adv_parse_simple_string(bytes, mut pos)?
+        .Atom { display: .Some(move hint), data: move data }
+    } else {
+        let data: Vec<u8> = csexp_adv_parse_simple_string(bytes, mut pos)?
+        .Atom { display: .None, data: move data }
+    }
+}
+
+/// Parses one human-readable Rivest Advanced S-Expression (`max_depth = 128`).
+pub fn csexp_parse_advanced(input: str) -> Csexp fails { Error } {
+    let bytes: [u8] = input
+    let pos: u64 = 0u64
+    let val: Csexp = csexp_adv_parse_one(bytes, mut pos, 0u64, DEFAULT_MAX_DEPTH)?
+    csexp_adv_skip_ws(bytes, mut pos)
+    if pos != bytes.len() {
+        fail Error.at(bytes, pos, .TrailingData, "trailing data after advanced csexp")
+    }
+    val
+}
+
+// --- Advanced Printer ---
+
+priv fn csexp_is_bare_token(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return false
+    }
+    if is_csexp_digit(data[0u64]) {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_csexp_token(data[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn csexp_is_printable_ascii(data: [u8]) -> bool {
+    for i in 0u64..data.len() {
+        let b: u8 = data[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn csexp_write_adv_simple(data: [u8], mut out: std.text.Builder) {
+    if csexp_is_bare_token(data) {
+        for i in 0u64..data.len() {
+            let b: u8 = data[i]
+            if b < 128u8 {
+                out.push_byte(b)
+            }
+        }
+        return ()
+    }
+    if csexp_is_printable_ascii(data) {
+        out.push_byte('"')
+        for i in 0u64..data.len() {
+            let b: u8 = data[i]
+            if b == '"' {
+                out.push_str("\\\"")
+            } else if b == '\\' {
+                out.push_str("\\\\")
+            } else {
+                out.push_byte(b)
+            }
+        }
+        out.push_byte('"')
+        return ()
+    }
+    out.push_byte('#')
+    for i in 0u64..data.len() {
+        let b: u8 = data[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
+    }
+    out.push_byte('#')
+}
+
+priv fn csexp_write_adv(val: Csexp, mut out: std.text.Builder) {
+    match val {
+        .Atom { display, data } => {
+            if display is .Some(d) {
+                out.push_byte('[')
+                csexp_write_adv_simple(d.view_of(), mut out)
+                out.push_byte(']')
+            }
+            csexp_write_adv_simple(data.view_of(), mut out)
+        },
+        .List(items) => {
+            out.push_byte('(')
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(' ')
+                }
+                csexp_write_adv(items[i], mut out)
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Formats `val` in Rivest Advanced human-readable notation (writing directly into `std.text.Builder`).
+pub fn csexp_to_advanced_string(val: Csexp) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    csexp_write_adv(val, mut b)
+    b.finish()
+}

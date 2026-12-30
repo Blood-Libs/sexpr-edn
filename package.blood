@@ -1,0 +1,10 @@
+/// `sexpr_edn`: a pure Blood parser, AST, validator, compact & pretty printer,
+/// and JSON bridge for S-Expressions (R7RS / Common Lisp / Emacs Lisp),
+/// Rivest Canonical S-Expressions (`csexp`), and Clojure EDN (`edn-format/edn`).
+Package {
+    name: "sexpr_edn"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

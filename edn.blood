@@ -1,0 +1,1477 @@
+/// Clojure EDN (Extensible Data Notation — 100% `edn-format/edn` specification):
+/// - Full AST (`Edn`): `Nil`, `Bool`, `Int`, `BigInt`, `Float`, `BigDecimal`, `Char`, `String`,
+///   `Symbol`, `Keyword`, `List`, `Vector`, `Map`, `Set`, `Tagged`
+/// - Commas `,` as whitespace, `;` line comments, recursive/chained `#_` discard (`#_ #_ a b c`),
+///   odd-map rejection, duplicate map key and set element validation, `max_depth` guard
+/// - Compact and pretty printers writing directly into `std.text.Builder`
+/// - Bidirectional `edn_to_json` / `json_to_edn` bridge with `std.json.Value`.
+namespace sexpr_edn
+
+/// A Clojure EDN value.
+pub enum Edn {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    /// Arbitrary-precision decimal integer (`123N`), stored normalized without trailing `N`.
+    BigInt(str),
+    Float(f64),
+    /// Arbitrary-precision decimal (`1.23M`), stored without trailing `M`.
+    BigDecimal(str),
+    /// Unicode scalar value (`\a`, `\newline`, `\u03BB`).
+    Char(u32),
+    String(str),
+    /// Symbol `(namespace, name)` — e.g., `foo` -> `(.None, "foo")`, `ns/foo` -> `(.Some("ns"), "foo")`, `/` -> `(.None, "/")`.
+    Symbol(Option<str>, str),
+    /// Keyword `(namespace, name)` — e.g., `:foo` -> `(.None, "foo")`, `:ns/foo` -> `(.Some("ns"), "foo")`.
+    Keyword(Option<str>, str),
+    List(Vec<Edn>),
+    Vector(Vec<Edn>),
+    Map(Vec<(Edn, Edn)>),
+    Set(Vec<Edn>),
+    Tagged(str, Edn),
+}
+
+priv fn edn_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn edn_vec_eq(a: [Edn], b: [Edn]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn edn_set_eq(a: [Edn], b: [Edn]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    // Fast path: identical order
+    let same_order: bool = for i in 0u64..n {
+        if a[i] != b[i] {
+            break false
+        }
+    } else {
+        true
+    }
+    if same_order {
+        return true
+    }
+    // Order-independent set equality (with exact multiplicity check)
+    for i in 0u64..n {
+        let count_a: u64 = 0u64
+        let count_b: u64 = 0u64
+        for j in 0u64..n {
+            if a[j] == a[i] { count_a += 1u64 }
+            if b[j] == a[i] { count_b += 1u64 }
+        }
+        if count_a != count_b {
+            return false
+        }
+    }
+    true
+}
+
+priv fn edn_map_eq(a: [(Edn, Edn)], b: [(Edn, Edn)]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    // Fast path: identical order
+    let same_order: bool = for i in 0u64..n {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 {
+            break false
+        }
+    } else {
+        true
+    }
+    if same_order {
+        return true
+    }
+    // Order-independent map equality (with exact multiplicity check)
+    for i in 0u64..n {
+        let count_a: u64 = 0u64
+        let count_b: u64 = 0u64
+        for j in 0u64..n {
+            if a[j].0 == a[i].0 && a[j].1 == a[i].1 { count_a += 1u64 }
+            if b[j].0 == a[i].0 && b[j].1 == a[i].1 { count_b += 1u64 }
+        }
+        if count_a != count_b {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Eq for Edn {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Nil, .Nil) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Int(x), .Int(y)) => x == y,
+            (.BigInt(x), .BigInt(y)) => x == y,
+            (.Float(x), .Float(y)) => f64_total_eq(x, y),
+            (.BigDecimal(x), .BigDecimal(y)) => x == y,
+            (.Char(x), .Char(y)) => x == y,
+            (.String(x), .String(y)) => x == y,
+            (.Symbol(nsa, na), .Symbol(nsb, nb)) => edn_opt_str_eq(nsa, nsb) && na == nb,
+            (.Keyword(nsa, na), .Keyword(nsb, nb)) => edn_opt_str_eq(nsa, nsb) && na == nb,
+            (.List(x), .List(y)) => edn_vec_eq(x.view_of(), y.view_of()),
+            (.Vector(x), .Vector(y)) => edn_vec_eq(x.view_of(), y.view_of()),
+            (.Map(x), .Map(y)) => edn_map_eq(x.view_of(), y.view_of()),
+            (.Set(x), .Set(y)) => edn_set_eq(x.view_of(), y.view_of()),
+            (.Tagged(ta, va), .Tagged(tb, vb)) => ta == tb && va == vb,
+            _ => false,
+        }
+    }
+}
+
+impl std.Hash for Edn {
+    @overflow(wrap)
+    fn hash(x: Self) -> u64 {
+        match x {
+            .Nil => 0x201u64,
+            .Bool(v) => if v { 0x202u64 } else { 0x203u64 },
+            .Int(v) => 0x204u64 ^ v.to_u64().wrapping_mul(std.hash.FNV_PRIME),
+            .BigInt(s) => 0x205u64 ^ std.hash.fnv1a(s).wrapping_mul(std.hash.FNV_PRIME),
+            .Float(v) => 0x206u64 ^ f64_total_hash(v).wrapping_mul(std.hash.FNV_PRIME),
+            .BigDecimal(s) => 0x207u64 ^ std.hash.fnv1a(s).wrapping_mul(std.hash.FNV_PRIME),
+            .Char(v) => 0x208u64 ^ v.to_u64().wrapping_mul(std.hash.FNV_PRIME),
+            .String(s) => 0x209u64 ^ std.hash.fnv1a(s).wrapping_mul(std.hash.FNV_PRIME),
+            .Symbol(ns, name) => {
+                let h: u64 = 0x20Au64 ^ std.hash.fnv1a(name)
+                if ns is .Some(p) {
+                    h = (h ^ std.hash.fnv1a(p)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+            .Keyword(ns, name) => {
+                let h: u64 = 0x20Bu64 ^ std.hash.fnv1a(name)
+                if ns is .Some(p) {
+                    h = (h ^ std.hash.fnv1a(p)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+            .List(items) => {
+                let h: u64 = 0x20Cu64 ^ items.len()
+                for item in items {
+                    h = (h ^ std.Hash.hash(item)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+            .Vector(items) => {
+                let h: u64 = 0x20Du64 ^ items.len()
+                for item in items {
+                    h = (h ^ std.Hash.hash(item)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+            .Map(entries) => {
+                // Commutative sum so equal maps in different order hash identically.
+                let acc: u64 = 0x20Eu64 ^ entries.len()
+                for entry in entries {
+                    let eh: u64 = (std.Hash.hash(entry.0).wrapping_mul(std.hash.FNV_PRIME)) ^ std.Hash.hash(entry.1)
+                    acc = acc.wrapping_add(eh)
+                }
+                acc
+            },
+            .Set(items) => {
+                // Commutative sum so equal sets in different order hash identically.
+                let acc: u64 = 0x20Fu64 ^ items.len()
+                for item in items {
+                    acc = acc.wrapping_add(std.Hash.hash(item).wrapping_mul(std.hash.FNV_PRIME))
+                }
+                acc
+            },
+            .Tagged(tag, inner) => {
+                let h: u64 = 0x210u64 ^ std.hash.fnv1a(tag)
+                (h ^ std.Hash.hash(inner)).wrapping_mul(std.hash.FNV_PRIME)
+            },
+        }
+    }
+}
+
+impl std.Show for Edn {
+    fn show(x: Self, mut s: str) {
+        s.push(to_edn_string(x))
+    }
+}
+
+// --- Ergonomic Constructors & Accessors ---
+
+@inline pub fn Edn.nil() -> Edn { .Nil }
+@inline pub fn Edn.bool_val(v: bool) -> Edn { .Bool(v) }
+@inline pub fn Edn.int(v: i64) -> Edn { .Int(v) }
+@inline pub fn Edn.big_int(s: str) -> Edn { .BigInt(s.clone()) }
+@inline pub fn Edn.float(v: f64) -> Edn { .Float(v) }
+@inline pub fn Edn.big_decimal(s: str) -> Edn { .BigDecimal(s.clone()) }
+@inline pub fn Edn.char_val(cp: u32) -> Edn { .Char(cp) }
+@inline pub fn Edn.string(s: str) -> Edn { .String(s.clone()) }
+@inline pub fn Edn.symbol(name: str) -> Edn { .Symbol(.None, name.clone()) }
+@inline pub fn Edn.symbol_ns(ns: str, name: str) -> Edn { .Symbol(.Some(ns.clone()), name.clone()) }
+@inline pub fn Edn.keyword(name: str) -> Edn { .Keyword(.None, name.clone()) }
+@inline pub fn Edn.keyword_ns(ns: str, name: str) -> Edn { .Keyword(.Some(ns.clone()), name.clone()) }
+@inline pub fn Edn.list(move items: Vec<Edn>) -> Edn { .List(move items) }
+@inline pub fn Edn.vector(move items: Vec<Edn>) -> Edn { .Vector(move items) }
+@inline pub fn Edn.map(move entries: Vec<(Edn, Edn)>) -> Edn { .Map(move entries) }
+@inline pub fn Edn.set(move items: Vec<Edn>) -> Edn { .Set(move items) }
+@inline pub fn Edn.tagged(tag: str, move inner: Edn) -> Edn { .Tagged(tag.clone(), move inner) }
+
+/// Looks up `key` in an `Edn.Map`, returning a borrowed view of its value.
+pub fn Edn.map_get(x: Edn, key: Edn) -> Option<view Edn> from { x } {
+    match x {
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == key {
+                    return .Some(entries[i].1)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Looks up an unqualified keyword `:name` in an `Edn.Map` with zero allocations.
+pub fn Edn.get_kw(x: Edn, name: str) -> Option<view Edn> from { x } {
+    match x {
+        .Map(entries) => {
+            for i in 0u64..entries.len() {
+                match entries[i].0 {
+                    .Keyword(.None, kn) if kn == name => return .Some(entries[i].1),
+                    _ => (),
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+// --- Options ---
+
+/// Configurable EDN parser options (strict `edn-format/edn` defaults).
+@derive(Copy, Eq, Hash, std.Show)
+pub struct EdnOptions {
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+    pub reject_duplicate_map_keys: bool = true,
+    pub reject_duplicate_set_elements: bool = true,
+}
+
+@inline
+pub fn EdnOptions.strict() -> EdnOptions {
+    EdnOptions {}
+}
+
+@inline
+pub fn EdnOptions.lenient_collections() -> EdnOptions {
+    EdnOptions {
+        reject_duplicate_map_keys: false,
+        reject_duplicate_set_elements: false,
+    }
+}
+
+/// Options controlling EDN ↔ JSON conversion.
+@derive(Copy, Eq, Hash, std.Show)
+pub struct EdnJsonOptions {
+    /// Convert valid EDN keyword-shaped JSON object keys to `Edn.Keyword` (else `Edn.String`).
+    pub keyword_keys: bool = true,
+    /// Unwrap standard `#inst` and `#uuid` tagged values directly to their inner JSON representation.
+    pub unwrap_std_tags: bool = true,
+}
+
+@inline
+pub fn EdnJsonOptions.default() -> EdnJsonOptions {
+    EdnJsonOptions {}
+}
+
+// --- Parser Core ---
+
+@derive(Copy)
+priv struct EdnParser {
+    priv pos: u64,
+    priv opts: EdnOptions,
+}
+
+/// Skips EDN whitespace (including commas `,`) and `;` line comments (via `std.bytes.find_byte`).
+priv fn edn_skip_ws_comments(bytes: [u8], mut p: EdnParser) {
+    let n: u64 = bytes.len()
+    while p.pos < n {
+        let b: u8 = bytes[p.pos]
+        if is_edn_ws(b) {
+            p.pos += 1u64
+        } else if b == ';' {
+            let nl: u64 = std.bytes.find_byte(bytes, p.pos + 1u64, n, '\n')
+            p.pos = if nl < n { nl + 1u64 } else { n }
+        } else {
+            break
+        }
+    }
+}
+
+/// Skips EDN whitespace, comments, and any `#_ <form>` discards (including chained `#_ #_ a b c`).
+priv fn edn_skip_trivia_and_discards(bytes: [u8], mut p: EdnParser, depth: u64) -> () fails { Error } {
+    let n: u64 = bytes.len()
+    while true {
+        edn_skip_ws_comments(bytes, mut p)
+        if p.pos + 1u64 < n && bytes[p.pos] == '#' && bytes[p.pos + 1u64] == '_' {
+            let mark: u64 = p.pos
+            if depth + 1u64 > p.opts.max_depth {
+                fail Error.at(bytes, mark, .MaxDepthExceeded, "max nesting depth exceeded in #_ discard")
+            }
+            p.pos += 2u64
+            // Recursively process any chained `#_` before parsing the form to discard!
+            edn_skip_trivia_and_discards(bytes, mut p, depth + 1u64)?
+            if p.pos >= n || bytes[p.pos] == ')' || bytes[p.pos] == ']' || bytes[p.pos] == '}' {
+                fail Error.at(bytes, mark, .MissingDiscardTarget, "#_ discard must be followed by an EDN form")
+            }
+            let _ = edn_parse_form(bytes, mut p, depth + 1u64)?
+        } else {
+            break
+        }
+    }
+}
+
+/// Parses an EDN string literal starting at `"`.
+priv fn edn_parse_string(bytes: [u8], mut p: EdnParser) -> Edn fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    p.pos += 1u64
+    // Fast path: escape-free string via SIMD `find_byte2`
+    let first: u64 = std.bytes.find_byte2(bytes, p.pos, n, '"', '\\')
+    if first < n && bytes[first] == '"' {
+        let s: str = slice_to_str(bytes, p.pos, first)?
+        p.pos = first + 1u64
+        return .String(move s)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    while p.pos < n {
+        let stop: u64 = std.bytes.find_byte2(bytes, p.pos, n, '"', '\\')
+        if stop > p.pos {
+            buf.push_bytes(bytes[p.pos..stop])
+        }
+        if stop >= n {
+            fail Error.at(bytes, open, .UnclosedString, "unterminated EDN string literal")
+        }
+        if bytes[stop] == '"' {
+            p.pos = stop + 1u64
+            let s: str = try { buf.to_str()? } catch {
+                std.Malformed { at } => fail Error.at(bytes, open + at, .InvalidUtf8, "invalid UTF-8 in EDN string"),
+            }
+            return .String(move s)
+        }
+        p.pos = stop + 1u64
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedString, "unterminated escape in EDN string")
+        }
+        let esc: u8 = bytes[p.pos]
+        p.pos += 1u64
+        if esc == 't' {
+            buf.push_byte('\t')
+        } else if esc == 'r' {
+            buf.push_byte('\r')
+        } else if esc == 'n' {
+            buf.push_byte('\n')
+        } else if esc == '\\' || esc == '"' {
+            buf.push_byte(esc)
+        } else if esc == 'u' {
+            let u1: u32 = parse_hex4(bytes, p.pos)?
+            p.pos += 4u64
+            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                // High surrogate: must be followed by `\uXXXX` low surrogate
+                if p.pos + 6u64 > n || bytes[p.pos] != '\\' || bytes[p.pos + 1u64] != 'u' {
+                    fail Error.at(bytes, p.pos, .InvalidUnicodeEscape, "unpaired high surrogate in EDN string")
+                }
+                let u2: u32 = parse_hex4(bytes, p.pos + 2u64)?
+                if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                    fail Error.at(bytes, p.pos + 2u64, .InvalidUnicodeEscape, "expected low surrogate after high surrogate")
+                }
+                p.pos += 6u64
+                let cp: u32 = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                let _ = buf.push_scalar(cp)
+            } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                fail Error.at(bytes, p.pos - 4u64, .InvalidUnicodeEscape, "unpaired low surrogate in EDN string")
+            } else {
+                let _ = buf.push_scalar(u1)
+            }
+        } else {
+            fail Error.at(bytes, p.pos - 1u64, .InvalidEscape, "invalid escape sequence in EDN string")
+        }
+    }
+    fail Error.at(bytes, open, .UnclosedString, "unterminated EDN string literal")
+}
+
+/// Parses an EDN character literal starting at `\`.
+priv fn edn_parse_char(bytes: [u8], mut p: EdnParser) -> Edn fails { Error } {
+    let n: u64 = bytes.len()
+    let bs: u64 = p.pos
+    p.pos += 1u64
+    if p.pos >= n {
+        fail Error.at(bytes, bs, .UnexpectedEof, "unexpected end of input after '\\'")
+    }
+    let start: u64 = p.pos
+    let (cp0, len0): (u32, u64) = decode_utf8_at(bytes, start)?
+    if start + len0 >= n || is_edn_delim(bytes[start + len0]) {
+        p.pos = start + len0
+        return .Char(cp0)
+    }
+    let end: u64 = start + len0
+    while end < n && !is_edn_delim(bytes[end]) {
+        end += 1u64
+    }
+    p.pos = end
+    if slice_eq_str(bytes, start, end, "newline") { return .Char(0x0Au32) }
+    if slice_eq_str(bytes, start, end, "return") { return .Char(0x0Du32) }
+    if slice_eq_str(bytes, start, end, "space") { return .Char(0x20u32) }
+    if slice_eq_str(bytes, start, end, "tab") { return .Char(0x09u32) }
+    if slice_eq_str(bytes, start, end, "formfeed") { return .Char(0x0Cu32) }
+    if slice_eq_str(bytes, start, end, "backspace") { return .Char(0x08u32) }
+    if end - start == 5u64 && bytes[start] == 'u' {
+        let cp: u32 = parse_hex4(bytes, start + 1u64)?
+        if !is_valid_scalar(cp) {
+            fail Error.at(bytes, start, .InvalidCharLiteral, "surrogate code point in \\uXXXX char literal")
+        }
+        return .Char(cp)
+    }
+    fail Error.at(bytes, bs, .InvalidCharLiteral, "unknown EDN character literal")
+}
+
+/// Normalizes an EDN BigInt token `bytes[start..end]` (already excluding trailing `N`),
+/// stripping leading `+` and converting `-0` to `"0"`.
+priv fn edn_normalize_bigint(bytes: [u8], start: u64, end: u64) -> str fails { Error } {
+    let s: u64 = start
+    if s < end && bytes[s] == '+' {
+        s += 1u64
+    }
+    if end - s == 2u64 && bytes[s] == '-' && bytes[s + 1u64] == '0' {
+        return "0"
+    }
+    slice_to_str(bytes, s, end)?
+}
+
+/// Parses an EDN integer, BigInt (`N`), float, or BigDecimal (`M`) from `bytes[start..end]`.
+priv fn edn_parse_number(bytes: [u8], start: u64, end: u64) -> Edn fails { Error } {
+    if start >= end {
+        fail Error.at(bytes, start, .InvalidNumber, "empty EDN number")
+    }
+    let last: u8 = bytes[end - 1u64]
+    let is_bigint: bool = last == 'N'
+    let is_bigdec: bool = last == 'M'
+    let num_end: u64 = if is_bigint || is_bigdec { end - 1u64 } else { end }
+    if start >= num_end {
+        fail Error.at(bytes, start, .InvalidNumber, "missing digits before N/M suffix")
+    }
+
+    let pos: u64 = start
+    let neg: bool = false
+    if bytes[pos] == '-' {
+        neg = true
+        pos += 1u64
+    } else if bytes[pos] == '+' {
+        pos += 1u64
+    }
+    if pos >= num_end || bytes[pos] < '0' || bytes[pos] > '9' {
+        fail Error.at(bytes, start, .InvalidNumber, "invalid EDN number")
+    }
+
+    // Integer part: either single '0' or [1-9][0-9]* (leading zeros forbidden by EDN spec)
+    let int_start: u64 = pos
+    if bytes[pos] == '0' {
+        pos += 1u64
+        if pos < num_end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            fail Error.at(bytes, int_start, .InvalidNumber, "leading zeros are not allowed in EDN numbers")
+        }
+    } else {
+        while pos < num_end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+    }
+
+    let has_frac: bool = false
+    if pos < num_end && bytes[pos] == '.' {
+        has_frac = true
+        pos += 1u64
+        let frac_digits: u64 = 0u64
+        while pos < num_end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            frac_digits += 1u64
+            pos += 1u64
+        }
+        if frac_digits == 0u64 {
+            fail Error.at(bytes, pos, .InvalidNumber, "expected digits after decimal point in EDN float")
+        }
+    }
+
+    let has_exp: bool = false
+    if pos < num_end && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        has_exp = true
+        pos += 1u64
+        if pos < num_end && (bytes[pos] == '+' || bytes[pos] == '-') {
+            pos += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while pos < num_end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            exp_digits += 1u64
+            pos += 1u64
+        }
+        if exp_digits == 0u64 {
+            fail Error.at(bytes, pos, .InvalidNumber, "expected exponent digits in EDN float")
+        }
+    }
+
+    if pos != num_end {
+        fail Error.at(bytes, pos, .InvalidNumber, "trailing characters in EDN number")
+    }
+
+    if is_bigint {
+        if has_frac || has_exp {
+            fail Error.at(bytes, start, .InvalidNumber, "BigInt suffix N cannot be used on decimal/exponent number")
+        }
+        return .BigInt(edn_normalize_bigint(bytes, start, num_end)?)
+    }
+    if is_bigdec {
+        let dec_start: u64 = if bytes[start] == '+' { start + 1u64 } else { start }
+        return .BigDecimal(slice_to_str(bytes, dec_start, num_end)?)
+    }
+    if has_frac || has_exp {
+        let f: f64 = try {
+            std.num.parse_f64_bytes(bytes[start..num_end])?
+        } catch {
+            std.Malformed { .. } => fail Error.at(bytes, start, .InvalidNumber, "invalid EDN floating-point number"),
+        }
+        return .Float(f)
+    }
+
+    // Parse signed 64-bit integer
+    let acc: u64 = 0u64
+    for i in int_start..num_end {
+        let d: u64 = (bytes[i] - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail Error.at(bytes, start, .NumberOverflow, "EDN integer overflows i64 (use N suffix for BigInt)")
+        }
+        acc = acc * 10u64 + d
+    }
+    if neg {
+        let min_mag: u64 = 9223372036854775808u64
+        if acc > min_mag {
+            fail Error.at(bytes, start, .NumberOverflow, "negative EDN integer overflows i64 (use N suffix for BigInt)")
+        }
+        if acc == min_mag {
+            return .Int(std.i64.MIN)
+        }
+        return .Int(0i64 - acc.to_i64())
+    }
+    if acc > 9223372036854775807u64 {
+        fail Error.at(bytes, start, .NumberOverflow, "EDN integer overflows i64 (use N suffix for BigInt)")
+    }
+    .Int(acc.to_i64())
+}
+
+/// Validates an EDN symbol segment (prefix or name) per `edn-format/edn`.
+priv fn edn_is_valid_sym_part(bytes: [u8], start: u64, end: u64, allow_leading_digit: bool) -> bool {
+    if start >= end {
+        return false
+    }
+    let b0: u8 = bytes[start]
+    if b0 == ':' || b0 == '#' {
+        return false
+    }
+    if !allow_leading_digit {
+        if !is_edn_sym_start(b0) {
+            return false
+        }
+        if (b0 == '+' || b0 == '-' || b0 == '.') && start + 1u64 < end {
+            let b1: u8 = bytes[start + 1u64]
+            if b1 >= '0' && b1 <= '9' {
+                return false
+            }
+        }
+    } else {
+        if !is_edn_sym_cont(b0) {
+            return false
+        }
+    }
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if b == '/' || !is_edn_sym_cont(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits and validates an EDN symbol or keyword slice `bytes[start..end]`.
+priv fn edn_split_ns_name(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    is_keyword: bool,
+) -> (Option<str>, str) fails { Error } {
+    let err_kind: ErrorKind = if is_keyword { .InvalidKeyword } else { .InvalidSymbol }
+    if start >= end {
+        fail Error.at(bytes, start, err_kind, "empty symbol or keyword")
+    }
+    // Standalone `/` is a valid symbol, but `:/` is NOT a valid keyword.
+    if end - start == 1u64 && bytes[start] == '/' {
+        if is_keyword {
+            fail Error.at(bytes, start, .InvalidKeyword, ":/ is not a valid EDN keyword")
+        }
+        return (.None, "/")
+    }
+    // Find first `/`
+    let slash: u64 = std.bytes.find_byte(bytes, start, end, '/')
+    if slash >= end {
+        if !edn_is_valid_sym_part(bytes, start, end, is_keyword) {
+            fail Error.at(bytes, start, err_kind, "invalid EDN symbol or keyword syntax")
+        }
+        let name: str = slice_to_str(bytes, start, end)?
+        return (.None, move name)
+    }
+    // Has `/`: prefix must be non-empty, name must be non-empty and contain no further `/`
+    if slash == start || slash + 1u64 >= end {
+        fail Error.at(bytes, start, err_kind, "invalid '/' placement in EDN symbol or keyword")
+    }
+    if !edn_is_valid_sym_part(bytes, start, slash, is_keyword) {
+        fail Error.at(bytes, start, err_kind, "invalid namespace in EDN symbol or keyword")
+    }
+    if !edn_is_valid_sym_part(bytes, slash + 1u64, end, is_keyword) {
+        fail Error.at(bytes, slash + 1u64, err_kind, "invalid name in EDN symbol or keyword")
+    }
+    let ns: str = slice_to_str(bytes, start, slash)?
+    let name: str = slice_to_str(bytes, slash + 1u64, end)?
+    (.Some(move ns), move name)
+}
+
+/// Checks if `elem` already exists in `items` (linear scan for small collections, hash index for large).
+priv fn edn_contains_linear(items: [Edn], target: Edn) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if `key` already exists in `entries` (linear scan for small maps).
+priv fn edn_map_contains_linear(entries: [(Edn, Edn)], key: Edn) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses an EDN list `(...)` or vector `[...]`.
+priv fn edn_parse_seq(bytes: [u8], mut p: EdnParser, close: u8, is_vec: bool, depth: u64) -> Edn fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, open, .MaxDepthExceeded, "max nesting depth exceeded")
+    }
+    p.pos += 1u64
+    let items: Vec<Edn> = Vec.new<Edn>()
+    while true {
+        edn_skip_trivia_and_discards(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed EDN list or vector")
+        }
+        let b: u8 = bytes[p.pos]
+        if b == close {
+            p.pos += 1u64
+            return if is_vec { .Vector(move items) } else { .List(move items) }
+        }
+        if b == ')' || b == ']' || b == '}' {
+            fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "mismatched closing delimiter in EDN")
+        }
+        items.push(edn_parse_form(bytes, mut p, depth + 1u64)?)
+    }
+    if is_vec { .Vector(move items) } else { .List(move items) }
+}
+
+/// Parses an EDN map `{k v ...}`, rejecting odd element counts and (by default) duplicate keys.
+priv fn edn_parse_map(bytes: [u8], mut p: EdnParser, depth: u64) -> Edn fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, open, .MaxDepthExceeded, "max nesting depth exceeded in map")
+    }
+    p.pos += 1u64
+    let entries: Vec<(Edn, Edn)> = Vec.new<(Edn, Edn)>()
+    let index: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    let use_index: bool = false
+    while true {
+        edn_skip_trivia_and_discards(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed EDN map '{'")
+        }
+        let b: u8 = bytes[p.pos]
+        if b == '}' {
+            p.pos += 1u64
+            return .Map(move entries)
+        }
+        if b == ')' || b == ']' {
+            fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "mismatched closing delimiter in EDN map")
+        }
+        let key_pos: u64 = p.pos
+        let key: Edn = edn_parse_form(bytes, mut p, depth + 1u64)?
+        edn_skip_trivia_and_discards(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed EDN map '{'")
+        }
+        if bytes[p.pos] == '}' {
+            fail Error.at(bytes, key_pos, .OddMapElements, "EDN map literal contains an odd number of forms")
+        }
+        if bytes[p.pos] == ')' || bytes[p.pos] == ']' {
+            fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "mismatched closing delimiter in EDN map")
+        }
+        let val: Edn = edn_parse_form(bytes, mut p, depth + 1u64)?
+        if p.opts.reject_duplicate_map_keys {
+            if !use_index && entries.len() < 16u64 {
+                if edn_map_contains_linear(entries.view_of(), key) {
+                    fail Error.at(bytes, key_pos, .DuplicateMapKey, "duplicate key in EDN map")
+                }
+            } else {
+                if !use_index {
+                    // Promote to hash-bucket index for O(N) large maps
+                    use_index = true
+                    for i in 0u64..entries.len() {
+                        let kh: u64 = std.Hash.hash(entries[i].0)
+                        let bucket: Vec<u64> = index.remove(kh) ?? Vec.new<u64>()
+                        bucket.push(i)
+                        index.insert(kh, move bucket)
+                    }
+                }
+                let kh: u64 = std.Hash.hash(key)
+                if index.get_view(kh) is .Some(bucket) {
+                    for bi in 0u64..bucket.len() {
+                        if entries[bucket[bi]].0 == key {
+                            fail Error.at(bytes, key_pos, .DuplicateMapKey, "duplicate key in EDN map")
+                        }
+                    }
+                }
+                let next_idx: u64 = entries.len()
+                let bucket: Vec<u64> = index.remove(kh) ?? Vec.new<u64>()
+                bucket.push(next_idx)
+                index.insert(kh, move bucket)
+            }
+        }
+        entries.push((move key, move val))
+    }
+    .Map(move entries)
+}
+
+/// Parses an EDN set `#{...}` (starting at `{`), validating uniqueness when enabled.
+priv fn edn_parse_set(bytes: [u8], mut p: EdnParser, depth: u64) -> Edn fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, open, .MaxDepthExceeded, "max nesting depth exceeded in set")
+    }
+    p.pos += 1u64
+    let items: Vec<Edn> = Vec.new<Edn>()
+    let index: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    let use_index: bool = false
+    while true {
+        edn_skip_trivia_and_discards(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed EDN set '#{'")
+        }
+        let b: u8 = bytes[p.pos]
+        if b == '}' {
+            p.pos += 1u64
+            return .Set(move items)
+        }
+        if b == ')' || b == ']' {
+            fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "mismatched closing delimiter in EDN set")
+        }
+        let elem_pos: u64 = p.pos
+        let elem: Edn = edn_parse_form(bytes, mut p, depth + 1u64)?
+        if p.opts.reject_duplicate_set_elements {
+            if !use_index && items.len() < 16u64 {
+                if edn_contains_linear(items.view_of(), elem) {
+                    fail Error.at(bytes, elem_pos, .DuplicateSetElement, "duplicate element in EDN set")
+                }
+            } else {
+                if !use_index {
+                    use_index = true
+                    for i in 0u64..items.len() {
+                        let eh: u64 = std.Hash.hash(items[i])
+                        let bucket: Vec<u64> = index.remove(eh) ?? Vec.new<u64>()
+                        bucket.push(i)
+                        index.insert(eh, move bucket)
+                    }
+                }
+                let eh: u64 = std.Hash.hash(elem)
+                if index.get_view(eh) is .Some(bucket) {
+                    for bi in 0u64..bucket.len() {
+                        if items[bucket[bi]] == elem {
+                            fail Error.at(bytes, elem_pos, .DuplicateSetElement, "duplicate element in EDN set")
+                        }
+                    }
+                }
+                let next_idx: u64 = items.len()
+                let bucket: Vec<u64> = index.remove(eh) ?? Vec.new<u64>()
+                bucket.push(next_idx)
+                index.insert(eh, move bucket)
+            }
+        }
+        items.push(move elem)
+    }
+    .Set(move items)
+}
+
+/// Parses an EDN `#...` dispatch form: `#{...}` set or `#tag <form>` tagged element.
+priv fn edn_parse_dispatch(bytes: [u8], mut p: EdnParser, depth: u64) -> Edn fails { Error } {
+    let n: u64 = bytes.len()
+    let hash_pos: u64 = p.pos
+    p.pos += 1u64
+    if p.pos >= n {
+        fail Error.at(bytes, hash_pos, .UnexpectedEof, "unexpected end of input after '#'")
+    }
+    let b: u8 = bytes[p.pos]
+    if b == '{' {
+        return edn_parse_set(bytes, mut p, depth)?
+    }
+    if b == '#' {
+        // Clojure / EDN symbolic floats: ##Inf, ##-Inf, ##NaN
+        p.pos += 1u64
+        let sym_start: u64 = p.pos
+        while p.pos < n && !is_edn_delim(bytes[p.pos]) {
+            p.pos += 1u64
+        }
+        if slice_eq_str(bytes, sym_start, p.pos, "Inf") {
+            return .Float(std.f64.from_bits(0x7FF0_0000_0000_0000u64))
+        }
+        if slice_eq_str(bytes, sym_start, p.pos, "-Inf") {
+            return .Float(std.f64.from_bits(0xFFF0_0000_0000_0000u64))
+        }
+        if slice_eq_str(bytes, sym_start, p.pos, "NaN") {
+            return .Float(std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+        }
+        fail Error.at(bytes, hash_pos, .InvalidHashDispatch, "unknown ## symbolic value")
+    }
+    if !is_ascii_alpha(b) {
+        fail Error.at(bytes, hash_pos, .InvalidHashDispatch, "EDN tag must begin with an alphabetic character")
+    }
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, hash_pos, .MaxDepthExceeded, "max nesting depth exceeded in tagged element")
+    }
+    let tag_start: u64 = p.pos
+    while p.pos < n && !is_edn_delim(bytes[p.pos]) {
+        p.pos += 1u64
+    }
+    let tag_end: u64 = p.pos
+    // Validate tag as a well-formed EDN symbol
+    let _ = edn_split_ns_name(bytes, tag_start, tag_end, false)?
+    let tag: str = slice_to_str(bytes, tag_start, tag_end)?
+    edn_skip_trivia_and_discards(bytes, mut p, depth + 1u64)?
+    if p.pos >= n || bytes[p.pos] == ')' || bytes[p.pos] == ']' || bytes[p.pos] == '}' {
+        fail Error.at(bytes, hash_pos, .InvalidTag, "tagged element must be followed by an EDN form")
+    }
+    let inner: Edn = edn_parse_form(bytes, mut p, depth + 1u64)?
+    .Tagged(move tag, move inner)
+}
+
+/// Parses one EDN form.
+priv fn edn_parse_form(bytes: [u8], mut p: EdnParser, depth: u64) -> Edn fails { Error } {
+    edn_skip_trivia_and_discards(bytes, mut p, depth)?
+    let n: u64 = bytes.len()
+    if p.pos >= n {
+        fail Error.at(bytes, p.pos, .UnexpectedEof, "unexpected end of input")
+    }
+    let b: u8 = bytes[p.pos]
+    if b == '(' { return edn_parse_seq(bytes, mut p, ')', false, depth)? }
+    if b == '[' { return edn_parse_seq(bytes, mut p, ']', true, depth)? }
+    if b == '{' { return edn_parse_map(bytes, mut p, depth)? }
+    if b == ')' || b == ']' || b == '}' {
+        fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "unexpected closing delimiter in EDN")
+    }
+    if b == '"' { return edn_parse_string(bytes, mut p)? }
+    if b == '\\' { return edn_parse_char(bytes, mut p)? }
+    if b == '#' { return edn_parse_dispatch(bytes, mut p, depth)? }
+
+    // Scan atom until EDN delimiter or EOF
+    let start: u64 = p.pos
+    while p.pos < n && !is_edn_delim(bytes[p.pos]) {
+        p.pos += 1u64
+    }
+    let end: u64 = p.pos
+
+    // Keyword `:foo` or `:ns/foo`
+    if b == ':' {
+        if end - start < 2u64 || bytes[start + 1u64] == ':' {
+            fail Error.at(bytes, start, .InvalidKeyword, "invalid EDN keyword")
+        }
+        let (ns, name): (Option<str>, str) = edn_split_ns_name(bytes, start + 1u64, end, true)?
+        return .Keyword(move ns, move name)
+    }
+
+    // Number: starts with digit, or +/- followed by digit
+    if (b >= '0' && b <= '9')
+        || ((b == '+' || b == '-') && start + 1u64 < end && bytes[start + 1u64] >= '0' && bytes[start + 1u64] <= '9') {
+        return edn_parse_number(bytes, start, end)?
+    }
+
+    // `.` followed by digit is invalid per EDN spec (neither float nor symbol)
+    if b == '.' && start + 1u64 < end && bytes[start + 1u64] >= '0' && bytes[start + 1u64] <= '9' {
+        fail Error.at(bytes, start, .InvalidNumber, "EDN floats require a leading digit before '.'")
+    }
+
+    // Built-in literals (unqualified only)
+    if slice_eq_str(bytes, start, end, "nil") { return .Nil }
+    if slice_eq_str(bytes, start, end, "true") { return .Bool(true) }
+    if slice_eq_str(bytes, start, end, "false") { return .Bool(false) }
+
+    // Symbol (`foo`, `ns/foo`, `/`)
+    let (ns, name): (Option<str>, str) = edn_split_ns_name(bytes, start, end, false)?
+    .Symbol(move ns, move name)
+}
+
+// --- Public EDN Parser Entry Points ---
+
+/// Parses a single EDN value from UTF-8 `bytes` with custom `opts`, rejecting trailing forms.
+pub fn parse_edn_bytes_with(bytes: [u8], opts: EdnOptions) -> Edn fails { Error } {
+    let p: EdnParser = EdnParser { pos: 0u64, opts }
+    let val: Edn = edn_parse_form(bytes, mut p, 0u64)?
+    edn_skip_trivia_and_discards(bytes, mut p, 0u64)?
+    if p.pos != bytes.len() {
+        fail Error.at(bytes, p.pos, .TrailingData, "trailing data after EDN value")
+    }
+    val
+}
+
+/// Parses a single EDN value using custom `opts`.
+pub fn parse_edn_with(input: str, opts: EdnOptions) -> Edn fails { Error } {
+    let bytes: [u8] = input
+    parse_edn_bytes_with(bytes, opts)?
+}
+
+/// Parses a single EDN value using strict `edn-format/edn` rules.
+pub fn parse_edn(input: str) -> Edn fails { Error } {
+    parse_edn_with(input, EdnOptions.strict())?
+}
+
+/// Parses zero or more top-level EDN values from `input` using custom `opts`.
+pub fn parse_edn_all_with(input: str, opts: EdnOptions) -> Vec<Edn> fails { Error } {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let p: EdnParser = EdnParser { pos: 0u64, opts }
+    let out: Vec<Edn> = Vec.new<Edn>()
+    while true {
+        edn_skip_trivia_and_discards(bytes, mut p, 0u64)?
+        if p.pos >= n {
+            break
+        }
+        out.push(edn_parse_form(bytes, mut p, 0u64)?)
+    }
+    out
+}
+
+/// Parses zero or more top-level EDN values using strict `edn-format/edn` rules.
+pub fn parse_edn_all(input: str) -> Vec<Edn> fails { Error } {
+    parse_edn_all_with(input, EdnOptions.strict())?
+}
+
+// --- Compact & Pretty EDN Printers (direct to `std.text.Builder`) ---
+
+priv fn edn_write_string(s: str, mut out: std.text.Builder) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let chunk_start: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        let needs_esc: bool = b == '"' || b == '\\' || b < 0x20u8
+        if !needs_esc {
+            i += 1u64
+            continue
+        }
+        if i > chunk_start {
+            out.push_str_range(s, chunk_start, i - chunk_start)
+        }
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_str("\\u")
+            out.push_hex(b.to_u64(), 4u64, .Upper)
+        }
+        i += 1u64
+        chunk_start = i
+    }
+    if n > chunk_start {
+        out.push_str_range(s, chunk_start, n - chunk_start)
+    }
+    out.push_byte('"')
+}
+
+priv fn edn_write_char(cp: u32, mut out: std.text.Builder) {
+    out.push_byte('\\')
+    if cp == 0x0Au32 {
+        out.push_str("newline")
+    } else if cp == 0x0Du32 {
+        out.push_str("return")
+    } else if cp == 0x20u32 {
+        out.push_str("space")
+    } else if cp == 0x09u32 {
+        out.push_str("tab")
+    } else if cp == 0x0Cu32 {
+        out.push_str("formfeed")
+    } else if cp == 0x08u32 {
+        out.push_str("backspace")
+    } else if cp >= 0x21u32 && cp <= 0x7Eu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte('u')
+        out.push_hex(cp.to_u64(), 4u64, .Upper)
+    } else {
+        let _ = out.push_scalar(cp)
+    }
+}
+
+/// Appends compact EDN text for `val` directly into `out`.
+pub fn write_edn_into(val: Edn, mut out: std.text.Builder) {
+    match val {
+        .Nil => out.push_str("nil"),
+        .Bool(v) => out.push_bool(v),
+        .Int(v) => out.push_i64(v),
+        .BigInt(s) => {
+            out.push_str(s)
+            out.push_byte('N')
+        },
+        .Float(v) => {
+            if is_f64_nan(v) {
+                out.push_str("##NaN")
+            } else if is_f64_inf(v) {
+                if (v.to_bits() >> 63u64) != 0u64 {
+                    out.push_str("##-Inf")
+                } else {
+                    out.push_str("##Inf")
+                }
+            } else {
+                push_f64_decimal(mut out, v)
+            }
+        },
+        .BigDecimal(s) => {
+            out.push_str(s)
+            out.push_byte('M')
+        },
+        .Char(cp) => edn_write_char(cp, mut out),
+        .String(s) => edn_write_string(s, mut out),
+        .Symbol(ns, name) => {
+            if ns is .Some(p) {
+                out.push_str(p)
+                out.push_byte('/')
+            }
+            out.push_str(name)
+        },
+        .Keyword(ns, name) => {
+            out.push_byte(':')
+            if ns is .Some(p) {
+                out.push_str(p)
+                out.push_byte('/')
+            }
+            out.push_str(name)
+        },
+        .List(items) => {
+            out.push_byte('(')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(' ') }
+                write_edn_into(items[i], mut out)
+            }
+            out.push_byte(')')
+        },
+        .Vector(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(' ') }
+                write_edn_into(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Map(entries) => {
+            out.push_byte('{')
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_edn_into(entries[i].0, mut out)
+                out.push_byte(' ')
+                write_edn_into(entries[i].1, mut out)
+            }
+            out.push_byte('}')
+        },
+        .Set(items) => {
+            out.push_str("#{")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(' ') }
+                write_edn_into(items[i], mut out)
+            }
+            out.push_byte('}')
+        },
+        .Tagged(tag, inner) => {
+            out.push_byte('#')
+            out.push_str(tag)
+            out.push_byte(' ')
+            write_edn_into(inner, mut out)
+        },
+    }
+}
+
+/// Formats `val` as compact EDN text.
+pub fn to_edn_string(val: Edn) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    write_edn_into(val, mut b)
+    b.finish()
+}
+
+priv fn edn_is_compound(val: Edn) -> bool {
+    match val {
+        .List(xs) => !xs.is_empty(),
+        .Vector(xs) => !xs.is_empty(),
+        .Map(xs) => !xs.is_empty(),
+        .Set(xs) => !xs.is_empty(),
+        .Tagged(_, inner) => edn_is_compound(inner),
+        _ => false,
+    }
+}
+
+priv fn edn_has_compound(items: [Edn]) -> bool {
+    for i in 0u64..items.len() {
+        if edn_is_compound(items[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_edn_pretty_into(val: Edn, indent_step: u64, level: u64, mut out: std.text.Builder) {
+    match val {
+        .List(items) => {
+            let n: u64 = items.len()
+            if n <= 4u64 && !edn_has_compound(items.view_of()) {
+                write_edn_into(val, mut out)
+                return ()
+            }
+            out.push_byte('(')
+            let child_col: u64 = (level + 1u64) * indent_step
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                }
+                write_edn_pretty_into(items[i], indent_step, level + 1u64, mut out)
+            }
+            out.push_byte(')')
+        },
+        .Vector(items) => {
+            let n: u64 = items.len()
+            if n <= 4u64 && !edn_has_compound(items.view_of()) {
+                write_edn_into(val, mut out)
+                return ()
+            }
+            out.push_byte('[')
+            let child_col: u64 = (level + 1u64) * indent_step
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                }
+                write_edn_pretty_into(items[i], indent_step, level + 1u64, mut out)
+            }
+            out.push_byte(']')
+        },
+        .Set(items) => {
+            let n: u64 = items.len()
+            if n <= 4u64 && !edn_has_compound(items.view_of()) {
+                write_edn_into(val, mut out)
+                return ()
+            }
+            out.push_str("#{")
+            let child_col: u64 = (level + 1u64) * indent_step
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                }
+                write_edn_pretty_into(items[i], indent_step, level + 1u64, mut out)
+            }
+            out.push_byte('}')
+        },
+        .Map(entries) => {
+            let n: u64 = entries.len()
+            if n == 0u64 {
+                out.push_str("{}")
+                return ()
+            }
+            out.push_byte('{')
+            let child_col: u64 = (level + 1u64) * indent_step
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                }
+                write_edn_pretty_into(entries[i].0, indent_step, level + 1u64, mut out)
+                out.push_byte(' ')
+                write_edn_pretty_into(entries[i].1, indent_step, level + 1u64, mut out)
+            }
+            out.push_byte('}')
+        },
+        .Tagged(tag, inner) => {
+            out.push_byte('#')
+            out.push_str(tag)
+            out.push_byte(' ')
+            write_edn_pretty_into(inner, indent_step, level, mut out)
+        },
+        _ => write_edn_into(val, mut out),
+    }
+}
+
+/// Formats `val` as indented pretty EDN text with custom `indent` width.
+pub fn to_edn_pretty_with(val: Edn, indent: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    write_edn_pretty_into(val, indent, 0u64, mut b)
+    b.finish()
+}
+
+/// Formats `val` as indented pretty EDN text (2-space indent).
+pub fn to_edn_pretty(val: Edn) -> str {
+    to_edn_pretty_with(val, 2u64)
+}
+
+// --- Bidirectional EDN ↔ JSON Bridge ---
+
+priv fn edn_qualified_str(ns: Option<str>, name: str) -> str {
+    match ns {
+        .None => name.clone(),
+        .Some(p) => {
+            let b: std.text.Builder = std.text.Builder.with_capacity(p.len() + 1u64 + name.len())
+            b.push_str(p)
+            b.push_byte('/')
+            b.push_str(name)
+            b.finish()
+        },
+    }
+}
+
+priv fn edn_map_key_to_json_str(key: Edn) -> str {
+    match key {
+        .String(s) => s.clone(),
+        .Keyword(ns, name) => edn_qualified_str(ns, name),
+        .Symbol(ns, name) => edn_qualified_str(ns, name),
+        .Char(cp) => std.text.from_scalar(cp),
+        other => to_edn_string(other),
+    }
+}
+
+/// Converts an `Edn` value into a `std.json.Value` using custom `opts`.
+pub fn edn_to_json_value_with(val: Edn, opts: EdnJsonOptions) -> std.json.Value fails { Error } {
+    match val {
+        .Nil => .Null,
+        .Bool(v) => .Bool { value: v },
+        .Int(v) => {
+            let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+            b.push_i64(v)
+            .Number { value: std.json.Number { text: b.finish() } }
+        },
+        .BigInt(s) => .Number { value: std.json.Number { text: s.clone() } },
+        .Float(v) => {
+            if !is_f64_finite(v) {
+                fail Error.without_pos(.UnsupportedJsonConversion, "non-finite float cannot be represented in RFC 8259 JSON")
+            }
+            let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+            push_f64_decimal(mut b, v)
+            .Number { value: std.json.Number { text: b.finish() } }
+        },
+        .BigDecimal(s) => .Number { value: std.json.Number { text: s.clone() } },
+        .Char(cp) => .Str { value: std.text.from_scalar(cp) },
+        .String(s) => .Str { value: s.clone() },
+        .Symbol(ns, name) => .Str { value: edn_qualified_str(ns, name) },
+        .Keyword(ns, name) => .Str { value: edn_qualified_str(ns, name) },
+        .List(items) => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(items.len())
+            for item in items {
+                out.push(edn_to_json_value_with(item, opts)?)
+            }
+            .List { items: move out }
+        },
+        .Vector(items) => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(items.len())
+            for item in items {
+                out.push(edn_to_json_value_with(item, opts)?)
+            }
+            .List { items: move out }
+        },
+        .Set(items) => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(items.len())
+            for item in items {
+                out.push(edn_to_json_value_with(item, opts)?)
+            }
+            .List { items: move out }
+        },
+        .Map(entries) => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.reserve(entries.len())
+            values.reserve(entries.len())
+            for entry in entries {
+                keys.push(edn_map_key_to_json_str(entry.0))
+                values.push(edn_to_json_value_with(entry.1, opts)?)
+            }
+            .Object { keys: move keys, values: move values }
+        },
+        .Tagged(tag, inner) => {
+            if opts.unwrap_std_tags && (tag == "inst" || tag == "uuid") {
+                return edn_to_json_value_with(inner, opts)?
+            }
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.reserve(2u64)
+            values.reserve(2u64)
+            keys.push("tag")
+            values.push(.Str { value: tag.clone() })
+            keys.push("value")
+            values.push(edn_to_json_value_with(inner, opts)?)
+            .Object { keys: move keys, values: move values }
+        },
+    }
+}
+
+/// Converts an `Edn` value into a `std.json.Value`.
+pub fn edn_to_json_value(val: Edn) -> std.json.Value fails { Error } {
+    edn_to_json_value_with(val, EdnJsonOptions.default())?
+}
+
+/// Encodes an `Edn` value into compact RFC 8259 JSON text using custom `opts`.
+pub fn edn_to_json_with(val: Edn, opts: EdnJsonOptions) -> str fails { Error } {
+    let jv: std.json.Value = edn_to_json_value_with(val, opts)?
+    std.json.encode(jv)
+}
+
+/// Encodes an `Edn` value into compact RFC 8259 JSON text.
+pub fn edn_to_json(val: Edn) -> str fails { Error } {
+    edn_to_json_with(val, EdnJsonOptions.default())?
+}
+
+/// Parses EDN text and converts it directly into compact RFC 8259 JSON text.
+pub fn edn_str_to_json(input: str) -> str fails { Error } {
+    let val: Edn = parse_edn(input)?
+    edn_to_json(val)?
+}
+
+priv fn json_key_to_edn(key: str, keyword_keys: bool) -> Edn {
+    if !keyword_keys || key.is_empty() {
+        return .String(key.clone())
+    }
+    let bytes: [u8] = key
+    if bytes[0u64] == ':' || (bytes.len() == 1u64 && bytes[0u64] == '/') {
+        return .String(key.clone())
+    }
+    let parsed: Option<(Option<str>, str)> = try {
+        .Some(edn_split_ns_name(bytes, 0u64, bytes.len(), true)?)
+    } catch {
+        Error { .. } => .None,
+    }
+    match parsed {
+        .Some((ns, name)) => .Keyword(move ns, move name),
+        .None => .String(key.clone()),
+    }
+}
+
+/// Converts a `std.json.Value` into an `Edn` value using custom `opts`.
+pub fn json_value_to_edn_with(val: std.json.Value, opts: EdnJsonOptions) -> Edn fails { Error } {
+    match val {
+        .Null => .Nil,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let bytes: [u8] = value.text
+            let n: u64 = bytes.len()
+            let has_dot_or_exp: bool = for i in 0u64..n {
+                let c: u8 = bytes[i]
+                if c == '.' || c == 'e' || c == 'E' {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_dot_or_exp {
+                let as_i64: Option<i64> = try {
+                    .Some(std.num.parse_i64_bytes(bytes)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if as_i64 is .Some(v) {
+                    return .Int(v)
+                }
+                return .BigInt(value.text.clone())
+            }
+            let f: f64 = try {
+                std.num.parse_f64_bytes(bytes)?
+            } catch {
+                std.Malformed { .. } => fail Error.without_pos(.InvalidJson, "invalid JSON number"),
+            }
+            .Float(f)
+        },
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<Edn> = Vec.with_capacity<Edn>(n)
+            for i in 0u64..n {
+                out.push(json_value_to_edn_with(items[i], opts)?)
+            }
+            .Vector(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = keys.len()
+            let entries: Vec<(Edn, Edn)> = Vec.with_capacity<(Edn, Edn)>(n)
+            for i in 0u64..n {
+                let k: Edn = json_key_to_edn(keys[i], opts.keyword_keys)
+                let v: Edn = json_value_to_edn_with(values[i], opts)?
+                entries.push((move k, move v))
+            }
+            .Map(move entries)
+        },
+    }
+}
+
+/// Converts a `std.json.Value` into an `Edn` value.
+pub fn json_value_to_edn(val: std.json.Value) -> Edn fails { Error } {
+    json_value_to_edn_with(val, EdnJsonOptions.default())?
+}
+
+/// Parses RFC 8259 JSON text and converts it into an `Edn` value using custom `opts`.
+pub fn json_to_edn_with(input: str, opts: EdnJsonOptions) -> Edn fails { Error } {
+    let bytes: [u8] = input
+    let jv: std.json.Value = try {
+        std.json.Value.parse(input)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.at(bytes, at, .InvalidJson, "invalid JSON input"),
+    }
+    json_value_to_edn_with(jv, opts)?
+}
+
+/// Parses RFC 8259 JSON text and converts it into an `Edn` value (valid identifier keys become keywords).
+pub fn json_to_edn(input: str) -> Edn fails { Error } {
+    json_to_edn_with(input, EdnJsonOptions.default())?
+}

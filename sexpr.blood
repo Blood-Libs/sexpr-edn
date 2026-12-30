@@ -1,0 +1,1920 @@
+/// S-Expressions (Scheme R7RS, Common Lisp, and Emacs Lisp):
+/// - Full AST (`SExpr`): `Nil`, `Null`, `Bool`, `Int`, `UInt`, `Float`, `Char`, `String`,
+///   `Symbol`, `Keyword`, `Bytes`, `List`, `DottedList`, `Vector`
+/// - Configurable dialects (`SExprOptions` / `SExprPrintOptions`): R7RS, Common Lisp, Emacs Lisp
+/// - Nested block comments `#| ... |#`, datum comments `#;`, bytevectors `#u8(...)` / `#vu8(...)`,
+///   pipe-quoted symbols `|...|`, quote shorthands `'`, `` ` ``, `,`, `,@`, and `max_depth` guard
+/// - Compact and pretty printers writing directly into `std.text.Builder`.
+namespace sexpr_edn
+
+/// A Lisp / Scheme S-Expression datum.
+pub enum SExpr {
+    /// Special nil value (`#nil` in Scheme, or `nil` when `NilBehavior.SpecialNil`).
+    Nil,
+    /// Empty list `()`.
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    /// Unicode scalar value (e.g., `'a'.to_u32()`, `0x03BBu32`).
+    Char(u32),
+    String(str),
+    Symbol(str),
+    /// Keyword name without its dialect sigil (`#:`, leading `:`, or trailing `:`).
+    Keyword(str),
+    Bytes(Vec<u8>),
+    /// Proper non-empty list `(a b c)`.
+    List(Vec<SExpr>),
+    /// Improper / dotted list `(a . b)` or `(a b . c)` where tail is not `Null`/`List`/`DottedList`.
+    DottedList(Vec<SExpr>, SExpr),
+    /// Vector `#(1 2 3)` (or `[1 2 3]` in Emacs Lisp).
+    Vector(Vec<SExpr>),
+}
+
+impl std.Eq for SExpr {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Nil, .Nil) => true,
+            (.Null, .Null) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Int(x), .Int(y)) => x == y,
+            (.UInt(x), .UInt(y)) => x == y,
+            (.Float(x), .Float(y)) => f64_total_eq(x, y),
+            (.Char(x), .Char(y)) => x == y,
+            (.String(x), .String(y)) => x == y,
+            (.Symbol(x), .Symbol(y)) => x == y,
+            (.Keyword(x), .Keyword(y)) => x == y,
+            (.Bytes(x), .Bytes(y)) => std.bytes.eq(x.view_of(), y.view_of()),
+            (.List(x), .List(y)) => sexpr_vec_eq(x.view_of(), y.view_of()),
+            (.Vector(x), .Vector(y)) => sexpr_vec_eq(x.view_of(), y.view_of()),
+            (.DottedList(hx, tx), .DottedList(hy, ty)) => {
+                sexpr_vec_eq(hx.view_of(), hy.view_of()) && tx == ty
+            },
+            // Treat `List([])` equal to `Null` if constructed manually.
+            (.List(x), .Null) => x.is_empty(),
+            (.Null, .List(y)) => y.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+priv fn sexpr_vec_eq(a: [SExpr], b: [SExpr]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Hash for SExpr {
+    @overflow(wrap)
+    fn hash(x: Self) -> u64 {
+        match x {
+            .Nil => 0x101u64,
+            .Null => 0x102u64,
+            .Bool(v) => if v { 0x103u64 } else { 0x104u64 },
+            .Int(v) => 0x105u64 ^ v.to_u64().wrapping_mul(std.hash.FNV_PRIME),
+            .UInt(v) => 0x106u64 ^ v.wrapping_mul(std.hash.FNV_PRIME),
+            .Float(v) => 0x107u64 ^ f64_total_hash(v).wrapping_mul(std.hash.FNV_PRIME),
+            .Char(v) => 0x108u64 ^ v.to_u64().wrapping_mul(std.hash.FNV_PRIME),
+            .String(s) => 0x109u64 ^ std.hash.fnv1a(s).wrapping_mul(std.hash.FNV_PRIME),
+            .Symbol(s) => 0x10Au64 ^ std.hash.fnv1a(s).wrapping_mul(std.hash.FNV_PRIME),
+            .Keyword(s) => 0x10Bu64 ^ std.hash.fnv1a(s).wrapping_mul(std.hash.FNV_PRIME),
+            .Bytes(bs) => 0x10Cu64 ^ std.hash.fnv1a(bs.view_of()).wrapping_mul(std.hash.FNV_PRIME),
+            .List(items) => {
+                if items.is_empty() {
+                    return 0x102u64
+                }
+                let h: u64 = 0x10Du64 ^ items.len()
+                for item in items {
+                    h = (h ^ std.Hash.hash(item)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+            .DottedList(head, tail) => {
+                let h: u64 = 0x10Eu64 ^ head.len()
+                for item in head {
+                    h = (h ^ std.Hash.hash(item)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                (h ^ std.Hash.hash(tail)).wrapping_mul(std.hash.FNV_PRIME)
+            },
+            .Vector(items) => {
+                let h: u64 = 0x10Fu64 ^ items.len()
+                for item in items {
+                    h = (h ^ std.Hash.hash(item)).wrapping_mul(std.hash.FNV_PRIME)
+                }
+                h
+            },
+        }
+    }
+}
+
+impl std.Show for SExpr {
+    fn show(x: Self, mut s: str) {
+        s.push(to_sexpr_string(x))
+    }
+}
+
+// --- Constructors & Canonical List / Cons Helpers ---
+
+@inline pub fn SExpr.nil() -> SExpr { .Nil }
+@inline pub fn SExpr.null() -> SExpr { .Null }
+@inline pub fn SExpr.bool_val(v: bool) -> SExpr { .Bool(v) }
+@inline pub fn SExpr.int(v: i64) -> SExpr { .Int(v) }
+@inline pub fn SExpr.uint(v: u64) -> SExpr { .UInt(v) }
+@inline pub fn SExpr.float(v: f64) -> SExpr { .Float(v) }
+@inline pub fn SExpr.char_val(cp: u32) -> SExpr { .Char(cp) }
+@inline pub fn SExpr.string(s: str) -> SExpr { .String(s.clone()) }
+@inline pub fn SExpr.symbol(s: str) -> SExpr { .Symbol(s.clone()) }
+@inline pub fn SExpr.keyword(s: str) -> SExpr { .Keyword(s.clone()) }
+@inline pub fn SExpr.bytes(move data: Vec<u8>) -> SExpr { .Bytes(move data) }
+@inline pub fn SExpr.vector(move items: Vec<SExpr>) -> SExpr { .Vector(move items) }
+
+/// Constructs a canonical proper list (returns `.Null` if `items` is empty).
+@inline
+pub fn SExpr.list(move items: Vec<SExpr>) -> SExpr {
+    if items.is_empty() {
+        .Null
+    } else {
+        .List(move items)
+    }
+}
+
+/// Constructs a canonical dotted list, normalizing `(a ... . ())` into a proper list
+/// and flattening `(a ... . (b ... . c))` into `(a ... b ... . c)`.
+pub fn SExpr.dotted_list(move items: Vec<SExpr>, move tail: SExpr) -> SExpr {
+    if items.is_empty() {
+        return tail
+    }
+    match move tail {
+        .Null => .List(move items),
+        .List(rest) => {
+            items.append_move(move rest)
+            .List(move items)
+        },
+        .DottedList(rest, end_tail) => {
+            items.append_move(move rest)
+            .DottedList(move items, move end_tail)
+        },
+        other => .DottedList(move items, move other),
+    }
+}
+
+/// Constructs a canonical cons cell `(car . cdr)`, normalizing proper lists automatically.
+pub fn SExpr.cons(move car: SExpr, move cdr: SExpr) -> SExpr {
+    let head: Vec<SExpr> = Vec.with_capacity<SExpr>(1u64)
+    head.push(move car)
+    SExpr.dotted_list(move head, move cdr)
+}
+
+@inline pub fn SExpr.is_null(x: SExpr) -> bool {
+    match x {
+        .Null => true,
+        .List(xs) => xs.is_empty(),
+        _ => false,
+    }
+}
+
+@inline pub fn SExpr.is_nil(x: SExpr) -> bool { x is .Nil }
+
+/// Returns the first element (`car`) of a non-empty list or dotted pair, or `.None`.
+pub fn SExpr.car(x: SExpr) -> Option<view SExpr> from { x } {
+    match x {
+        .List(xs) => xs.get_view(0u64),
+        .DottedList(xs, _) => xs.get_view(0u64),
+        _ => .None,
+    }
+}
+
+/// Returns the tail (`cdr`) of a non-empty list or dotted pair as an owned `SExpr`, or `.None`.
+pub fn SExpr.cdr(x: SExpr) -> Option<SExpr> {
+    match x {
+        .List(xs) => {
+            let n: u64 = xs.len()
+            if n == 0u64 {
+                return .None
+            }
+            if n == 1u64 {
+                return .Some(.Null)
+            }
+            let rest: Vec<SExpr> = Vec.with_capacity<SExpr>(n - 1u64)
+            for i in 1u64..n {
+                rest.push(xs[i].clone())
+            }
+            .Some(.List(move rest))
+        },
+        .DottedList(xs, tail) => {
+            let n: u64 = xs.len()
+            if n == 0u64 {
+                return .None
+            }
+            if n == 1u64 {
+                return .Some(tail.clone())
+            }
+            let rest: Vec<SExpr> = Vec.with_capacity<SExpr>(n - 1u64)
+            for i in 1u64..n {
+                rest.push(xs[i].clone())
+            }
+            .Some(.DottedList(move rest, tail.clone()))
+        },
+        _ => .None,
+    }
+}
+
+// --- Dialect & Options ---
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum NilBehavior {
+    Symbol,
+    EmptyList,
+    SpecialNil,
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum TBehavior {
+    Symbol,
+    BoolTrue,
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum BracketBehavior {
+    List,
+    Vector,
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum KeywordStyle {
+    Octothorpe,
+    ColonPrefix,
+    ColonPostfix,
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum StringDialect {
+    R7RS,
+    Elisp,
+}
+
+@derive(Copy, Eq, Hash, std.Show)
+pub enum CharDialect {
+    R7RS,
+    Elisp,
+}
+
+/// Configurable S-Expression parser dialect options.
+@derive(Copy, Eq, Hash, std.Show)
+pub struct SExprOptions {
+    pub allow_octothorpe_kw: bool = true,
+    pub allow_colon_prefix_kw: bool = false,
+    pub allow_colon_postfix_kw: bool = false,
+    pub nil_behavior: NilBehavior = .Symbol,
+    pub t_behavior: TBehavior = .Symbol,
+    pub brackets: BracketBehavior = .List,
+    pub string_dialect: StringDialect = .R7RS,
+    pub char_dialect: CharDialect = .R7RS,
+    pub racket_hash_percent: bool = false,
+    pub leading_digit_symbols: bool = false,
+    pub expand_quotes: bool = true,
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+}
+
+/// Default Scheme R7RS dialect (`#t`/`#f`/`#true`/`#false`, `#nil`, `#:kw`, `#u8(...)`, `#(...)`,
+/// `#\...`, nested `#|...|#` comments, `#;` datum comments, `[...]` as lists).
+@inline
+pub fn SExprOptions.r7rs() -> SExprOptions {
+    SExprOptions {}
+}
+
+/// Minimal Scheme dialect with no keyword syntax enabled (matching `lexpr::parse::Options::new()`).
+@inline
+pub fn SExprOptions.scheme_no_keywords() -> SExprOptions {
+    SExprOptions { allow_octothorpe_kw: false }
+}
+
+/// Common Lisp dialect (`nil` -> `()`, `t` -> `#t`, `:kw` prefix keywords, quotes, `#(...)`).
+@inline
+pub fn SExprOptions.common_lisp() -> SExprOptions {
+    SExprOptions {
+        allow_octothorpe_kw: false,
+        allow_colon_prefix_kw: true,
+        allow_colon_postfix_kw: false,
+        nil_behavior: .EmptyList,
+        t_behavior: .BoolTrue,
+        brackets: .List,
+        string_dialect: .R7RS,
+        char_dialect: .R7RS,
+    }
+}
+
+/// Emacs Lisp dialect (`nil` -> `()`, `t` -> `#t`, `:kw`, `[...]` vectors, `?c` chars,
+/// Elisp string/unibyte escapes, leading-digit symbols).
+@inline
+pub fn SExprOptions.elisp() -> SExprOptions {
+    SExprOptions {
+        allow_octothorpe_kw: false,
+        allow_colon_prefix_kw: true,
+        allow_colon_postfix_kw: false,
+        nil_behavior: .EmptyList,
+        t_behavior: .BoolTrue,
+        brackets: .Vector,
+        string_dialect: .Elisp,
+        char_dialect: .Elisp,
+        leading_digit_symbols: true,
+    }
+}
+
+/// Configurable S-Expression printer dialect options.
+@derive(Copy, Eq, Hash, std.Show)
+pub struct SExprPrintOptions {
+    pub keyword_style: KeywordStyle = .Octothorpe,
+    pub nil_as_symbol: bool = false,
+    pub bool_as_symbol: bool = false,
+    pub vector_brackets: bool = false,
+    pub bytes_r6rs: bool = false,
+    pub bytes_elisp: bool = false,
+    pub string_dialect: StringDialect = .R7RS,
+    pub char_dialect: CharDialect = .R7RS,
+}
+
+@inline
+pub fn SExprPrintOptions.r7rs() -> SExprPrintOptions {
+    SExprPrintOptions {}
+}
+
+@inline
+pub fn SExprPrintOptions.common_lisp() -> SExprPrintOptions {
+    SExprPrintOptions {
+        keyword_style: .ColonPrefix,
+        nil_as_symbol: true,
+        bool_as_symbol: true,
+    }
+}
+
+@inline
+pub fn SExprPrintOptions.elisp() -> SExprPrintOptions {
+    SExprPrintOptions {
+        keyword_style: .ColonPrefix,
+        nil_as_symbol: true,
+        bool_as_symbol: true,
+        vector_brackets: true,
+        bytes_elisp: true,
+        string_dialect: .Elisp,
+        char_dialect: .Elisp,
+    }
+}
+
+// --- Parser Core ---
+
+@derive(Copy)
+priv struct SExprParser {
+    priv pos: u64,
+    priv opts: SExprOptions,
+}
+
+/// Skips whitespace, `;` line comments (via `std.bytes.find_byte`), and nested `#| ... |#` block comments.
+priv fn sexpr_skip_trivia(bytes: [u8], mut p: SExprParser) -> () fails { Error } {
+    let n: u64 = bytes.len()
+    while p.pos < n {
+        let b: u8 = bytes[p.pos]
+        if is_sexpr_ws(b) {
+            p.pos += 1u64
+        } else if b == ';' {
+            let nl: u64 = std.bytes.find_byte(bytes, p.pos + 1u64, n, '\n')
+            p.pos = if nl < n { nl + 1u64 } else { n }
+        } else if b == '#' && p.pos + 1u64 < n && bytes[p.pos + 1u64] == '|' {
+            let start: u64 = p.pos
+            p.pos += 2u64
+            let nest: u64 = 1u64
+            while nest > 0u64 {
+                if p.pos >= n {
+                    fail Error.at(bytes, start, .UnclosedComment, "unterminated #| ... |# block comment")
+                }
+                let hit: u64 = std.bytes.find_byte2(bytes, p.pos, n, '#', '|')
+                if hit >= n {
+                    fail Error.at(bytes, start, .UnclosedComment, "unterminated #| ... |# block comment")
+                }
+                if hit + 1u64 < n && bytes[hit] == '#' && bytes[hit + 1u64] == '|' {
+                    nest += 1u64
+                    p.pos = hit + 2u64
+                } else if hit + 1u64 < n && bytes[hit] == '|' && bytes[hit + 1u64] == '#' {
+                    nest -= 1u64
+                    p.pos = hit + 2u64
+                } else {
+                    p.pos = hit + 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Skips whitespace, comments, and any `#; <datum>` datum comments before the next real datum.
+priv fn sexpr_skip_trivia_and_datum_comments(bytes: [u8], mut p: SExprParser, depth: u64) -> () fails { Error } {
+    let n: u64 = bytes.len()
+    while true {
+        sexpr_skip_trivia(bytes, mut p)?
+        if p.pos + 1u64 < n && bytes[p.pos] == '#' && bytes[p.pos + 1u64] == ';' {
+            let mark: u64 = p.pos
+            if depth + 1u64 > p.opts.max_depth {
+                fail Error.at(bytes, mark, .MaxDepthExceeded, "max nesting depth exceeded in #; datum comment")
+            }
+            p.pos += 2u64
+            sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth + 1u64)?
+            if p.pos >= n || bytes[p.pos] == ')' || bytes[p.pos] == ']' {
+                fail Error.at(bytes, mark, .MissingDiscardTarget, "#; datum comment must be followed by a datum")
+            }
+            let _ = sexpr_parse_datum(bytes, mut p, depth + 1u64)?
+        } else {
+            break
+        }
+    }
+}
+
+/// Checks if byte `b` stops an atom (R7RS delimiter or quote prefix).
+@inline
+priv fn is_sexpr_atom_stop(b: u8, expand_quotes: bool) -> bool {
+    if is_sexpr_delim(b) {
+        return true
+    }
+    if expand_quotes && (b == '\'' || b == '`' || b == ',') {
+        return true
+    }
+    false
+}
+
+/// Reads an R7RS `\x<hex>;` inline scalar escape (after `\x`).
+priv fn sexpr_parse_r7rs_hex_escape(bytes: [u8], mut p: SExprParser) -> u32 fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    let cp: u64 = 0u64
+    let digits: u64 = 0u64
+    while p.pos < n {
+        let b: u8 = bytes[p.pos]
+        if b == ';' {
+            if digits == 0u64 {
+                fail Error.at(bytes, start, .InvalidUnicodeEscape, "empty \\x; hex escape")
+            }
+            p.pos += 1u64
+            if cp > 0x10FFFFu64 || !is_valid_scalar(cp.to_u32()) {
+                fail Error.at(bytes, start, .InvalidUnicodeEscape, "hex escape is not a valid Unicode scalar")
+            }
+            return cp.to_u32()
+        }
+        let v: u8 = hex_val(b)
+        if v >= 16u8 {
+            fail Error.at(bytes, p.pos, .InvalidUnicodeEscape, "invalid hex digit in \\x...; escape")
+        }
+        if cp <= 0x10FFFFu64 {
+            cp = (cp << 4u64) | v.to_u64()
+        }
+        digits += 1u64
+        p.pos += 1u64
+    }
+    fail Error.at(bytes, n, .UnexpectedEof, "unterminated \\x...; hex escape")
+}
+
+/// Parses an R7RS string literal starting at `"`.
+priv fn sexpr_parse_string_r7rs(bytes: [u8], mut p: SExprParser) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    p.pos += 1u64
+    // Fast path: escape-free string via SIMD `find_byte2`
+    let first: u64 = std.bytes.find_byte2(bytes, p.pos, n, '"', '\\')
+    if first < n && bytes[first] == '"' {
+        let s: str = slice_to_str(bytes, p.pos, first)?
+        p.pos = first + 1u64
+        return .String(move s)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    while p.pos < n {
+        let stop: u64 = std.bytes.find_byte2(bytes, p.pos, n, '"', '\\')
+        if stop > p.pos {
+            buf.push_bytes(bytes[p.pos..stop])
+        }
+        if stop >= n {
+            fail Error.at(bytes, open, .UnclosedString, "unterminated string literal")
+        }
+        if bytes[stop] == '"' {
+            p.pos = stop + 1u64
+            let s: str = try { buf.to_str()? } catch {
+                std.Malformed { at } => fail Error.at(bytes, open + at, .InvalidUtf8, "invalid UTF-8 in string"),
+            }
+            return .String(move s)
+        }
+        p.pos = stop + 1u64
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedString, "unterminated escape in string")
+        }
+        let esc: u8 = bytes[p.pos]
+        p.pos += 1u64
+        if esc == 'a' {
+            buf.push_byte(0x07u8)
+        } else if esc == 'b' {
+            buf.push_byte(0x08u8)
+        } else if esc == 't' {
+            buf.push_byte('\t')
+        } else if esc == 'n' {
+            buf.push_byte('\n')
+        } else if esc == 'v' {
+            buf.push_byte(0x0Bu8)
+        } else if esc == 'f' {
+            buf.push_byte(0x0Cu8)
+        } else if esc == 'r' {
+            buf.push_byte('\r')
+        } else if esc == '"' || esc == '\\' || esc == '|' {
+            buf.push_byte(esc)
+        } else if esc == 'x' {
+            let cp: u32 = sexpr_parse_r7rs_hex_escape(bytes, mut p)?
+            let _ = buf.push_scalar(cp)
+        } else if esc == ' ' || esc == '\t' || esc == '\n' || esc == '\r' {
+            // R7RS intraline whitespace + line ending continuation
+            let saw_nl: bool = esc == '\n' || esc == '\r'
+            if esc == '\r' && p.pos < n && bytes[p.pos] == '\n' {
+                p.pos += 1u64
+            }
+            while !saw_nl && p.pos < n && (bytes[p.pos] == ' ' || bytes[p.pos] == '\t') {
+                p.pos += 1u64
+            }
+            if !saw_nl {
+                if p.pos < n && bytes[p.pos] == '\r' {
+                    p.pos += 1u64
+                    if p.pos < n && bytes[p.pos] == '\n' {
+                        p.pos += 1u64
+                    }
+                    saw_nl = true
+                } else if p.pos < n && bytes[p.pos] == '\n' {
+                    p.pos += 1u64
+                    saw_nl = true
+                }
+            }
+            if !saw_nl {
+                fail Error.at(bytes, p.pos, .InvalidEscape, "invalid whitespace escape in R7RS string")
+            }
+            while p.pos < n && (bytes[p.pos] == ' ' || bytes[p.pos] == '\t') {
+                p.pos += 1u64
+            }
+        } else {
+            fail Error.at(bytes, p.pos - 1u64, .InvalidEscape, "unknown escape sequence in string")
+        }
+    }
+    fail Error.at(bytes, open, .UnclosedString, "unterminated string literal")
+}
+
+/// Parses an Emacs Lisp `\N{U+...}` unicode escape (after `\N`).
+priv fn sexpr_parse_elisp_named_unicode(bytes: [u8], mut p: SExprParser) -> u32 fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    if p.pos + 3u64 >= n || bytes[p.pos] != '{' || bytes[p.pos + 1u64] != 'U' || bytes[p.pos + 2u64] != '+' {
+        fail Error.at(bytes, start, .InvalidUnicodeEscape, "expected {U+XXXX} after \\N")
+    }
+    p.pos += 3u64
+    let cp: u64 = 0u64
+    let digits: u64 = 0u64
+    while p.pos < n && bytes[p.pos] != '}' {
+        let v: u8 = hex_val(bytes[p.pos])
+        if v >= 16u8 {
+            fail Error.at(bytes, p.pos, .InvalidUnicodeEscape, "invalid hex digit in \\N{U+...}")
+        }
+        if cp <= 0x10FFFFu64 {
+            cp = (cp << 4u64) | v.to_u64()
+        }
+        digits += 1u64
+        p.pos += 1u64
+    }
+    if p.pos >= n || bytes[p.pos] != '}' || digits == 0u64 || cp > 0x10FFFFu64 || !is_valid_scalar(cp.to_u32()) {
+        fail Error.at(bytes, start, .InvalidUnicodeEscape, "invalid \\N{U+...} escape")
+    }
+    p.pos += 1u64
+    cp.to_u32()
+}
+
+/// Parses an Emacs Lisp string literal (producing `SExpr.Bytes` for unibyte raw byte strings,
+/// or `SExpr.String` for UTF-8 strings, matching `lexpr-rs`).
+priv fn sexpr_parse_string_elisp(bytes: [u8], mut p: SExprParser) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    p.pos += 1u64
+    let first: u64 = std.bytes.find_byte2(bytes, p.pos, n, '"', '\\')
+    if first < n && bytes[first] == '"' {
+        let s: str = slice_to_str(bytes, p.pos, first)?
+        p.pos = first + 1u64
+        return .String(move s)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let has_raw_high_byte: bool = false
+    let has_unicode_char: bool = false
+    while p.pos < n {
+        let stop: u64 = std.bytes.find_byte2(bytes, p.pos, n, '"', '\\')
+        if stop > p.pos {
+            for k in p.pos..stop {
+                if bytes[k] >= 0x80u8 {
+                    has_unicode_char = true
+                }
+            }
+            buf.push_bytes(bytes[p.pos..stop])
+        }
+        if stop >= n {
+            fail Error.at(bytes, open, .UnclosedString, "unterminated elisp string")
+        }
+        if bytes[stop] == '"' {
+            p.pos = stop + 1u64
+            if has_raw_high_byte && has_unicode_char {
+                fail Error.at(bytes, open, .InvalidEscape, "cannot mix non-ASCII raw bytes and Unicode in elisp string")
+            }
+            if has_raw_high_byte {
+                return .Bytes(std.bytes.Bytes.into_vec(move buf))
+            }
+            let s: str = try { buf.to_str()? } catch {
+                std.Malformed { at } => fail Error.at(bytes, open + at, .InvalidUtf8, "invalid UTF-8 in elisp string"),
+            }
+            return .String(move s)
+        }
+        p.pos = stop + 1u64
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedString, "unterminated escape in elisp string")
+        }
+        let esc: u8 = bytes[p.pos]
+        p.pos += 1u64
+        if esc == 'a' {
+            buf.push_byte(0x07u8)
+        } else if esc == 'b' {
+            buf.push_byte(0x08u8)
+        } else if esc == 't' {
+            buf.push_byte('\t')
+        } else if esc == 'n' {
+            buf.push_byte('\n')
+        } else if esc == 'v' {
+            buf.push_byte(0x0Bu8)
+        } else if esc == 'f' {
+            buf.push_byte(0x0Cu8)
+        } else if esc == 'r' {
+            buf.push_byte('\r')
+        } else if esc == 'e' {
+            buf.push_byte(0x1Bu8)
+        } else if esc == 's' {
+            buf.push_byte(' ')
+        } else if esc == 'd' {
+            buf.push_byte(0x7Fu8)
+        } else if esc == ' ' || esc == '\n' {
+            // Elisp `\ ` and `\<newline>` are ignored
+        } else if esc == '^' {
+            if p.pos >= n {
+                fail Error.at(bytes, p.pos, .InvalidEscape, "truncated \\^ control escape")
+            }
+            let ch: u8 = bytes[p.pos]
+            p.pos += 1u64
+            let ctrl: u8 = if ch == '?' { 0x7Fu8 } else if ch >= 'a' && ch <= 'z' { (ch - 32u8) & 0x1Fu8 } else { ch & 0x1Fu8 }
+            buf.push_byte(ctrl)
+        } else if esc == 'u' {
+            let cp: u32 = parse_hex4(bytes, p.pos)?
+            if !is_valid_scalar(cp) {
+                fail Error.at(bytes, p.pos, .InvalidUnicodeEscape, "invalid scalar in \\uXXXX")
+            }
+            p.pos += 4u64
+            if cp >= 0x80u32 {
+                has_unicode_char = true
+            }
+            let _ = buf.push_scalar(cp)
+        } else if esc == 'U' {
+            let cp: u32 = parse_hex8(bytes, p.pos)?
+            if !is_valid_scalar(cp) {
+                fail Error.at(bytes, p.pos, .InvalidUnicodeEscape, "invalid scalar in \\UXXXXXXXX")
+            }
+            p.pos += 8u64
+            if cp >= 0x80u32 {
+                has_unicode_char = true
+            }
+            let _ = buf.push_scalar(cp)
+        } else if esc == 'N' {
+            let cp: u32 = sexpr_parse_elisp_named_unicode(bytes, mut p)?
+            if cp >= 0x80u32 {
+                has_unicode_char = true
+            }
+            let _ = buf.push_scalar(cp)
+        } else if esc == 'x' {
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while p.pos < n {
+                let v: u8 = hex_val(bytes[p.pos])
+                if v >= 16u8 {
+                    break
+                }
+                if val <= 0x10FFFFu64 {
+                    val = (val << 4u64) | v.to_u64()
+                }
+                digits += 1u64
+                p.pos += 1u64
+            }
+            if digits == 0u64 || val > 0x10FFFFu64 {
+                fail Error.at(bytes, p.pos, .InvalidEscape, "invalid \\x hex escape in elisp string")
+            }
+            if val >= 0x80u64 && val <= 0xFFu64 {
+                has_raw_high_byte = true
+                buf.push_byte(val.to_u8())
+            } else if val < 0x80u64 {
+                buf.push_byte(val.to_u8())
+            } else {
+                if !is_valid_scalar(val.to_u32()) {
+                    fail Error.at(bytes, p.pos, .InvalidUnicodeEscape, "invalid scalar in \\x escape")
+                }
+                has_unicode_char = true
+                let _ = buf.push_scalar(val.to_u32())
+            }
+        } else if esc >= '0' && esc <= '7' {
+            let val: u64 = (esc - '0').to_u64()
+            let count: u64 = 1u64
+            while count < 3u64 && p.pos < n && bytes[p.pos] >= '0' && bytes[p.pos] <= '7' {
+                val = (val << 3u64) | (bytes[p.pos] - '0').to_u64()
+                count += 1u64
+                p.pos += 1u64
+            }
+            if val > 255u64 {
+                fail Error.at(bytes, p.pos, .InvalidEscape, "octal escape out of range in elisp string")
+            }
+            if val >= 0x80u64 {
+                has_raw_high_byte = true
+            }
+            buf.push_byte(val.to_u8())
+        } else {
+            buf.push_byte(esc)
+        }
+    }
+    fail Error.at(bytes, open, .UnclosedString, "unterminated elisp string")
+}
+
+/// Parses an R7RS pipe-quoted symbol `|...|` starting at `|`.
+priv fn sexpr_parse_pipe_symbol(bytes: [u8], mut p: SExprParser) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    p.pos += 1u64
+    let first: u64 = std.bytes.find_byte2(bytes, p.pos, n, '|', '\\')
+    if first < n && bytes[first] == '|' {
+        let s: str = slice_to_str(bytes, p.pos, first)?
+        p.pos = first + 1u64
+        return .Symbol(move s)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    while p.pos < n {
+        let stop: u64 = std.bytes.find_byte2(bytes, p.pos, n, '|', '\\')
+        if stop > p.pos {
+            buf.push_bytes(bytes[p.pos..stop])
+        }
+        if stop >= n {
+            fail Error.at(bytes, open, .UnclosedSymbol, "unterminated |...| pipe-quoted symbol")
+        }
+        if bytes[stop] == '|' {
+            p.pos = stop + 1u64
+            let s: str = try { buf.to_str()? } catch {
+                std.Malformed { at } => fail Error.at(bytes, open + at, .InvalidUtf8, "invalid UTF-8 in symbol"),
+            }
+            return .Symbol(move s)
+        }
+        p.pos = stop + 1u64
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedSymbol, "unterminated escape in |...| symbol")
+        }
+        let esc: u8 = bytes[p.pos]
+        p.pos += 1u64
+        if esc == 'a' {
+            buf.push_byte(0x07u8)
+        } else if esc == 'b' {
+            buf.push_byte(0x08u8)
+        } else if esc == 't' {
+            buf.push_byte('\t')
+        } else if esc == 'n' {
+            buf.push_byte('\n')
+        } else if esc == 'r' {
+            buf.push_byte('\r')
+        } else if esc == '|' || esc == '\\' || esc == '"' {
+            buf.push_byte(esc)
+        } else if esc == 'x' {
+            let cp: u32 = sexpr_parse_r7rs_hex_escape(bytes, mut p)?
+            let _ = buf.push_scalar(cp)
+        } else {
+            fail Error.at(bytes, p.pos - 1u64, .InvalidEscape, "invalid escape in |...| symbol")
+        }
+    }
+    fail Error.at(bytes, open, .UnclosedSymbol, "unterminated |...| pipe-quoted symbol")
+}
+
+/// Parses a signed or unsigned integer in `radix` (2, 8, 10, 16) from `bytes[start..end]`.
+priv fn sexpr_parse_radix_int(bytes: [u8], start: u64, end: u64, radix: u64) -> SExpr fails { Error } {
+    if start >= end {
+        fail Error.at(bytes, start, .InvalidNumber, "empty integer literal")
+    }
+    let pos: u64 = start
+    let neg: bool = false
+    if bytes[pos] == '-' {
+        neg = true
+        pos += 1u64
+    } else if bytes[pos] == '+' {
+        pos += 1u64
+    }
+    if pos >= end {
+        fail Error.at(bytes, start, .InvalidNumber, "missing digits after sign")
+    }
+    let acc: u64 = 0u64
+    while pos < end {
+        let d: u8 = hex_val(bytes[pos])
+        if d.to_u64() >= radix {
+            fail Error.at(bytes, pos, .InvalidNumber, "invalid digit for radix")
+        }
+        let dv: u64 = d.to_u64()
+        if acc > (std.u64.MAX - dv) / radix {
+            fail Error.at(bytes, start, .NumberOverflow, "integer literal overflows 64 bits")
+        }
+        acc = acc * radix + dv
+        pos += 1u64
+    }
+    if neg {
+        let min_mag: u64 = 9223372036854775808u64
+        if acc > min_mag {
+            fail Error.at(bytes, start, .NumberOverflow, "negative integer overflows i64")
+        }
+        if acc == min_mag {
+            return .Int(std.i64.MIN)
+        }
+        return .Int(0i64 - acc.to_i64())
+    }
+    if acc <= 9223372036854775807u64 {
+        .Int(acc.to_i64())
+    } else {
+        .UInt(acc)
+    }
+}
+
+/// Attempts to parse `bytes[start..end]` as a decimal integer or float (including R7RS inf/nan).
+/// Returns `.Some(num)` if it matches number syntax, `.None` if it is not a numeric token,
+/// or fails with `Error` on malformed/overflowing numeric tokens when `allow_symbol_fallback` is false.
+priv fn sexpr_try_parse_decimal(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    allow_symbol_fallback: bool,
+) -> Option<SExpr> fails { Error } {
+    let n: u64 = end - start
+    if n == 0u64 {
+        return .None
+    }
+    // R7RS special floats
+    if slice_eq_ascii_lower(bytes, start, end, "+inf.0") {
+        return .Some(.Float(std.f64.from_bits(0x7FF0_0000_0000_0000u64)))
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "-inf.0") {
+        return .Some(.Float(std.f64.from_bits(0xFFF0_0000_0000_0000u64)))
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "+nan.0") {
+        return .Some(.Float(std.f64.from_bits(0x7FF8_0000_0000_0000u64)))
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "-nan.0") {
+        return .Some(.Float(std.f64.from_bits(0xFFF8_0000_0000_0000u64)))
+    }
+
+    let b0: u8 = bytes[start]
+    let pos: u64 = start
+    let has_sign: bool = false
+    if b0 == '+' || b0 == '-' {
+        has_sign = true
+        pos += 1u64
+        if pos >= end {
+            return .None // bare "+" or "-" is a symbol
+        }
+    }
+    let first_num: u8 = bytes[pos]
+    let looks_numeric: bool = (first_num >= '0' && first_num <= '9')
+        || (first_num == '.' && pos + 1u64 < end && bytes[pos + 1u64] >= '0' && bytes[pos + 1u64] <= '9')
+    if !looks_numeric {
+        return .None
+    }
+
+    // Classify integer vs float
+    let is_float: bool = false
+    let valid_syntax: bool = true
+    let has_int_digits: bool = false
+    let has_frac_digits: bool = false
+    while pos < end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+        has_int_digits = true
+        pos += 1u64
+    }
+    if pos < end && bytes[pos] == '.' {
+        is_float = true
+        pos += 1u64
+        while pos < end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            has_frac_digits = true
+            pos += 1u64
+        }
+    }
+    if pos < end && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        is_float = true
+        pos += 1u64
+        if pos < end && (bytes[pos] == '+' || bytes[pos] == '-') {
+            pos += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while pos < end && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            exp_digits += 1u64
+            pos += 1u64
+        }
+        if exp_digits == 0u64 {
+            valid_syntax = false
+        }
+    }
+    if pos != end || (!has_int_digits && !has_frac_digits) {
+        valid_syntax = false
+    }
+
+    if !valid_syntax {
+        if allow_symbol_fallback || (has_sign && first_num == '.') {
+            return .None
+        }
+        fail Error.at(bytes, start, .InvalidNumber, "malformed numeric literal")
+    }
+
+    if !is_float {
+        return .Some(sexpr_parse_radix_int(bytes, start, end, 10u64)?)
+    }
+    let f: f64 = try {
+        std.num.parse_f64_bytes(bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => {
+            if allow_symbol_fallback {
+                return .None
+            }
+            fail Error.at(bytes, start, .InvalidNumber, "invalid float literal")
+        },
+    }
+    .Some(.Float(f))
+}
+
+/// Parses an R7RS character literal starting after `#\`.
+priv fn sexpr_parse_char_r7rs(bytes: [u8], mut p: SExprParser) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    if start >= n {
+        fail Error.at(bytes, start, .UnexpectedEof, "unexpected end of input after #\\")
+    }
+    let (cp0, len0): (u32, u64) = decode_utf8_at(bytes, start)?
+    // Single char followed by EOF or delimiter -> literal character (including `#\ `, `#\(`, `#\x`)
+    if start + len0 >= n || is_sexpr_atom_stop(bytes[start + len0], p.opts.expand_quotes) {
+        p.pos = start + len0
+        return .Char(cp0)
+    }
+    // Multi-char name or hex scalar `#\x...`
+    let end: u64 = start + len0
+    while end < n && !is_sexpr_atom_stop(bytes[end], p.opts.expand_quotes) {
+        end += 1u64
+    }
+    p.pos = end
+    if (bytes[start] == 'x' || bytes[start] == 'X') && end > start + 1u64 {
+        let val: u64 = 0u64
+        for i in (start + 1u64)..end {
+            let v: u8 = hex_val(bytes[i])
+            if v >= 16u8 {
+                fail Error.at(bytes, i, .InvalidCharLiteral, "invalid hex digit in #\\x character literal")
+            }
+            if val <= 0x10FFFFu64 {
+                val = (val << 4u64) | v.to_u64()
+            }
+        }
+        if val > 0x10FFFFu64 || !is_valid_scalar(val.to_u32()) {
+            fail Error.at(bytes, start, .InvalidCharLiteral, "hex character literal is not a valid Unicode scalar")
+        }
+        return .Char(val.to_u32())
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "nul") || slice_eq_ascii_lower(bytes, start, end, "null") {
+        return .Char(0x00u32)
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "alarm") { return .Char(0x07u32) }
+    if slice_eq_ascii_lower(bytes, start, end, "backspace") { return .Char(0x08u32) }
+    if slice_eq_ascii_lower(bytes, start, end, "tab") { return .Char(0x09u32) }
+    if slice_eq_ascii_lower(bytes, start, end, "linefeed") || slice_eq_ascii_lower(bytes, start, end, "newline") {
+        return .Char(0x0Au32)
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "vtab") { return .Char(0x0Bu32) }
+    if slice_eq_ascii_lower(bytes, start, end, "page") { return .Char(0x0Cu32) }
+    if slice_eq_ascii_lower(bytes, start, end, "return") { return .Char(0x0Du32) }
+    if slice_eq_ascii_lower(bytes, start, end, "esc") || slice_eq_ascii_lower(bytes, start, end, "escape") {
+        return .Char(0x1Bu32)
+    }
+    if slice_eq_ascii_lower(bytes, start, end, "space") { return .Char(0x20u32) }
+    if slice_eq_ascii_lower(bytes, start, end, "delete") { return .Char(0x7Fu32) }
+    fail Error.at(bytes, start, .InvalidCharLiteral, "unknown R7RS character name")
+}
+
+/// Parses an Emacs Lisp character literal starting at `?`.
+priv fn sexpr_parse_char_elisp(bytes: [u8], mut p: SExprParser) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    p.pos += 1u64
+    if p.pos >= n {
+        fail Error.at(bytes, start, .UnexpectedEof, "unexpected end of input after ?")
+    }
+    if bytes[p.pos] != '\\' {
+        let (cp, len): (u32, u64) = decode_utf8_at(bytes, p.pos)?
+        p.pos += len
+        return .Char(cp)
+    }
+    p.pos += 1u64
+    if p.pos >= n {
+        fail Error.at(bytes, start, .UnexpectedEof, "unexpected end of input after ?\\")
+    }
+    let esc: u8 = bytes[p.pos]
+    p.pos += 1u64
+    if esc == 'a' { return .Char(0x07u32) }
+    if esc == 'b' { return .Char(0x08u32) }
+    if esc == 't' { return .Char(0x09u32) }
+    if esc == 'n' { return .Char(0x0Au32) }
+    if esc == 'v' { return .Char(0x0Bu32) }
+    if esc == 'f' { return .Char(0x0Cu32) }
+    if esc == 'r' { return .Char(0x0Du32) }
+    if esc == 'e' { return .Char(0x1Bu32) }
+    if esc == 's' { return .Char(0x20u32) }
+    if esc == 'd' { return .Char(0x7Fu32) }
+    if esc == 'u' {
+        let cp: u32 = parse_hex4(bytes, p.pos)?
+        if !is_valid_scalar(cp) {
+            fail Error.at(bytes, p.pos, .InvalidCharLiteral, "invalid scalar in ?\\uXXXX")
+        }
+        p.pos += 4u64
+        return .Char(cp)
+    }
+    if esc == 'U' {
+        let cp: u32 = parse_hex8(bytes, p.pos)?
+        if !is_valid_scalar(cp) {
+            fail Error.at(bytes, p.pos, .InvalidCharLiteral, "invalid scalar in ?\\UXXXXXXXX")
+        }
+        p.pos += 8u64
+        return .Char(cp)
+    }
+    if esc == 'N' {
+        let cp: u32 = sexpr_parse_elisp_named_unicode(bytes, mut p)?
+        return .Char(cp)
+    }
+    if esc == 'x' {
+        let val: u64 = 0u64
+        let digits: u64 = 0u64
+        while p.pos < n {
+            let v: u8 = hex_val(bytes[p.pos])
+            if v >= 16u8 {
+                break
+            }
+            if val <= 0x10FFFFu64 {
+                val = (val << 4u64) | v.to_u64()
+            }
+            digits += 1u64
+            p.pos += 1u64
+        }
+        if digits == 0u64 || val > 0x10FFFFu64 || !is_valid_scalar(val.to_u32()) {
+            fail Error.at(bytes, start, .InvalidCharLiteral, "invalid ?\\x hex character")
+        }
+        return .Char(val.to_u32())
+    }
+    if esc >= '0' && esc <= '7' {
+        let val: u64 = (esc - '0').to_u64()
+        let count: u64 = 1u64
+        while count < 3u64 && p.pos < n && bytes[p.pos] >= '0' && bytes[p.pos] <= '7' {
+            val = (val << 3u64) | (bytes[p.pos] - '0').to_u64()
+            count += 1u64
+            p.pos += 1u64
+        }
+        return .Char(val.to_u32())
+    }
+    .Char(esc.to_u32())
+}
+
+/// Parses a `#u8(...)` or `#vu8(...)` bytevector after the opening `(`.
+priv fn sexpr_parse_bytevector(bytes: [u8], mut p: SExprParser, depth: u64) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, open, .MaxDepthExceeded, "max nesting depth exceeded in bytevector")
+    }
+    p.pos += 1u64
+    let out: Vec<u8> = Vec.new<u8>()
+    while true {
+        sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed bytevector")
+        }
+        if bytes[p.pos] == ')' {
+            p.pos += 1u64
+            return .Bytes(move out)
+        }
+        let elem_pos: u64 = p.pos
+        let elem: SExpr = sexpr_parse_datum(bytes, mut p, depth + 1u64)?
+        match elem {
+            .Int(v) if v >= 0i64 && v <= 255i64 => out.push(v.to_u8()),
+            _ => fail Error.at(bytes, elem_pos, .InvalidByteVector, "bytevector element must be integer in 0..=255"),
+        }
+    }
+    .Bytes(move out)
+}
+
+/// Parses a vector `#(...)` or `[...]` starting at the opening delimiter.
+priv fn sexpr_parse_vector(bytes: [u8], mut p: SExprParser, close: u8, depth: u64) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, open, .MaxDepthExceeded, "max nesting depth exceeded in vector")
+    }
+    p.pos += 1u64
+    let items: Vec<SExpr> = Vec.new<SExpr>()
+    while true {
+        sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed vector")
+        }
+        if bytes[p.pos] == close {
+            p.pos += 1u64
+            return .Vector(move items)
+        }
+        if bytes[p.pos] == ')' || bytes[p.pos] == ']' {
+            fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "mismatched closing delimiter in vector")
+        }
+        items.push(sexpr_parse_datum(bytes, mut p, depth + 1u64)?)
+    }
+    .Vector(move items)
+}
+
+/// Parses a list `(...)` or `[...]` with full support for dotted pairs `(a b . c)` and improper list errors.
+priv fn sexpr_parse_list(bytes: [u8], mut p: SExprParser, close: u8, depth: u64) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let open: u64 = p.pos
+    if depth + 1u64 > p.opts.max_depth {
+        fail Error.at(bytes, open, .MaxDepthExceeded, "max nesting depth exceeded in list")
+    }
+    p.pos += 1u64
+    let items: Vec<SExpr> = Vec.new<SExpr>()
+    while true {
+        sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth + 1u64)?
+        if p.pos >= n {
+            fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed list")
+        }
+        let b: u8 = bytes[p.pos]
+        if b == close {
+            p.pos += 1u64
+            return SExpr.list(move items)
+        }
+        if b == ')' || b == ']' {
+            fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "mismatched closing delimiter in list")
+        }
+        // Check for standalone dotted-pair separator `.`
+        if b == '.' && (p.pos + 1u64 >= n || is_sexpr_atom_stop(bytes[p.pos + 1u64], p.opts.expand_quotes)) {
+            if items.is_empty() {
+                fail Error.at(bytes, p.pos, .InvalidDot, "unexpected '.' at start of list")
+            }
+            let dot_pos: u64 = p.pos
+            p.pos += 1u64
+            sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth + 1u64)?
+            if p.pos >= n || bytes[p.pos] == ')' || bytes[p.pos] == ']' {
+                fail Error.at(bytes, dot_pos, .InvalidDot, "expected tail datum after '.'")
+            }
+            let tail: SExpr = sexpr_parse_datum(bytes, mut p, depth + 1u64)?
+            sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth + 1u64)?
+            if p.pos >= n {
+                fail Error.at(bytes, open, .UnclosedDelimiter, "unclosed dotted list")
+            }
+            if bytes[p.pos] != close {
+                fail Error.at(bytes, p.pos, .InvalidDot, "expected closing delimiter after dotted tail")
+            }
+            p.pos += 1u64
+            return SExpr.dotted_list(move items, move tail)
+        }
+        items.push(sexpr_parse_datum(bytes, mut p, depth + 1u64)?)
+    }
+    SExpr.list(move items)
+}
+
+/// Scans an atom slice until a delimiter or EOF.
+priv fn sexpr_scan_atom_end(bytes: [u8], start: u64, expand_quotes: bool) -> u64 {
+    let n: u64 = bytes.len()
+    let pos: u64 = start
+    while pos < n && !is_sexpr_atom_stop(bytes[pos], expand_quotes) {
+        pos += 1u64
+    }
+    pos
+}
+
+/// Parses a `#...` dispatch token (booleans, `#nil`, `#:kw`, `#(...)`, `#u8(...)`, `#vu8(...)`,
+/// `#\char`, `#b`/`#o`/`#d`/`#x` radix numbers, `#%symbol`).
+priv fn sexpr_parse_hash(bytes: [u8], mut p: SExprParser, depth: u64) -> SExpr fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    p.pos += 1u64
+    if p.pos >= n {
+        fail Error.at(bytes, start, .UnexpectedEof, "unexpected end of input after '#'")
+    }
+    let b: u8 = bytes[p.pos]
+    if b == '(' {
+        return sexpr_parse_vector(bytes, mut p, ')', depth)?
+    }
+    if b == '\\' {
+        p.pos += 1u64
+        return sexpr_parse_char_r7rs(bytes, mut p)?
+    }
+    if b == ':' {
+        if !p.opts.allow_octothorpe_kw {
+            fail Error.at(bytes, start, .InvalidHashDispatch, "#: keyword syntax disabled in active options")
+        }
+        p.pos += 1u64
+        let kw_start: u64 = p.pos
+        let kw_end: u64 = sexpr_scan_atom_end(bytes, kw_start, p.opts.expand_quotes)
+        if kw_end == kw_start {
+            fail Error.at(bytes, start, .InvalidKeyword, "empty #: keyword")
+        }
+        let name: str = slice_to_str(bytes, kw_start, kw_end)?
+        p.pos = kw_end
+        return .Keyword(move name)
+    }
+    if b == '%' {
+        if !p.opts.racket_hash_percent {
+            fail Error.at(bytes, start, .InvalidHashDispatch, "#% symbols disabled in active options")
+        }
+        let sym_end: u64 = sexpr_scan_atom_end(bytes, start, p.opts.expand_quotes)
+        let name: str = slice_to_str(bytes, start, sym_end)?
+        p.pos = sym_end
+        return .Symbol(move name)
+    }
+    // Check `#u8(` or `#vu8(`
+    if (b == 'u' || b == 'U') && p.pos + 2u64 < n && bytes[p.pos + 1u64] == '8' && bytes[p.pos + 2u64] == '(' {
+        p.pos += 2u64
+        return sexpr_parse_bytevector(bytes, mut p, depth)?
+    }
+    if (b == 'v' || b == 'V') && p.pos + 3u64 < n
+        && (bytes[p.pos + 1u64] == 'u' || bytes[p.pos + 1u64] == 'U')
+        && bytes[p.pos + 2u64] == '8' && bytes[p.pos + 3u64] == '(' {
+        p.pos += 3u64
+        return sexpr_parse_bytevector(bytes, mut p, depth)?
+    }
+    // Scan rest of `#<atom>`
+    let end: u64 = sexpr_scan_atom_end(bytes, p.pos, p.opts.expand_quotes)
+    let tok_start: u64 = p.pos
+    p.pos = end
+
+    // Booleans and `#nil`
+    if slice_eq_ascii_lower(bytes, tok_start, end, "t") || slice_eq_ascii_lower(bytes, tok_start, end, "true") {
+        return .Bool(true)
+    }
+    if slice_eq_ascii_lower(bytes, tok_start, end, "f") || slice_eq_ascii_lower(bytes, tok_start, end, "false") {
+        return .Bool(false)
+    }
+    if slice_eq_ascii_lower(bytes, tok_start, end, "nil") {
+        return .Nil
+    }
+
+    // Radix / exactness numeric prefixes (`#x`, `#b`, `#o`, `#d`, optionally combined with `#e`/`#i`)
+    let num_pos: u64 = tok_start
+    let radix: u64 = 0u64
+    let exactness: u8 = 0u8 // 0=none, 1=exact(#e), 2=inexact(#i)
+    let c0: u8 = bytes[num_pos]
+    let lc0: u8 = if c0 >= 'A' && c0 <= 'Z' { c0 + 32u8 } else { c0 }
+    if lc0 == 'b' {
+        radix = 2u64
+        num_pos += 1u64
+    } else if lc0 == 'o' {
+        radix = 8u64
+        num_pos += 1u64
+    } else if lc0 == 'd' {
+        radix = 10u64
+        num_pos += 1u64
+    } else if lc0 == 'x' {
+        radix = 16u64
+        num_pos += 1u64
+    } else if lc0 == 'e' || lc0 == 'i' {
+        exactness = if lc0 == 'e' { 1u8 } else { 2u8 }
+        num_pos += 1u64
+        if num_pos + 1u64 < end && bytes[num_pos] == '#' {
+            let c1: u8 = bytes[num_pos + 1u64]
+            let lc1: u8 = if c1 >= 'A' && c1 <= 'Z' { c1 + 32u8 } else { c1 }
+            if lc1 == 'b' { radix = 2u64; num_pos += 2u64 }
+            else if lc1 == 'o' { radix = 8u64; num_pos += 2u64 }
+            else if lc1 == 'd' { radix = 10u64; num_pos += 2u64 }
+            else if lc1 == 'x' { radix = 16u64; num_pos += 2u64 }
+        }
+    }
+    if radix != 0u64 || exactness != 0u8 {
+        if radix == 0u64 {
+            radix = 10u64
+        }
+        if radix == 10u64 {
+            let dec: Option<SExpr> = sexpr_try_parse_decimal(bytes, num_pos, end, false)?
+            if dec is .Some(v) {
+                if exactness == 2u8 {
+                    match v {
+                        .Int(n_i) => return .Float(n_i.to_f64()),
+                        .UInt(n_u) => return .Float(n_u.to_f64()),
+                        other => return other,
+                    }
+                }
+                return v
+            }
+            fail Error.at(bytes, start, .InvalidNumber, "invalid #d numeric literal")
+        }
+        let v: SExpr = sexpr_parse_radix_int(bytes, num_pos, end, radix)?
+        if exactness == 2u8 {
+            match v {
+                .Int(n_i) => return .Float(n_i.to_f64()),
+                .UInt(n_u) => return .Float(n_u.to_f64()),
+                other => return other,
+            }
+        }
+        return v
+    }
+
+    fail Error.at(bytes, start, .InvalidHashDispatch, "unknown # dispatch sequence")
+}
+
+/// Parses one S-Expression datum.
+priv fn sexpr_parse_datum(bytes: [u8], mut p: SExprParser, depth: u64) -> SExpr fails { Error } {
+    sexpr_skip_trivia_and_datum_comments(bytes, mut p, depth)?
+    let n: u64 = bytes.len()
+    if p.pos >= n {
+        fail Error.at(bytes, p.pos, .UnexpectedEof, "unexpected end of input")
+    }
+    let b: u8 = bytes[p.pos]
+    if b == '(' {
+        return sexpr_parse_list(bytes, mut p, ')', depth)?
+    }
+    if b == '[' {
+        match p.opts.brackets {
+            .List => return sexpr_parse_list(bytes, mut p, ']', depth)?,
+            .Vector => return sexpr_parse_vector(bytes, mut p, ']', depth)?,
+        }
+    }
+    if b == ')' || b == ']' {
+        fail Error.at(bytes, p.pos, .UnexpectedCloseDelimiter, "unexpected closing delimiter")
+    }
+    if b == '"' {
+        match p.opts.string_dialect {
+            .R7RS => return sexpr_parse_string_r7rs(bytes, mut p)?,
+            .Elisp => return sexpr_parse_string_elisp(bytes, mut p)?,
+        }
+    }
+    if b == '|' {
+        return sexpr_parse_pipe_symbol(bytes, mut p)?
+    }
+    if b == '#' {
+        return sexpr_parse_hash(bytes, mut p, depth)?
+    }
+    if b == '?' && p.opts.char_dialect is .Elisp {
+        return sexpr_parse_char_elisp(bytes, mut p)?
+    }
+    if p.opts.expand_quotes && (b == '\'' || b == '`' || b == ',') {
+        let qpos: u64 = p.pos
+        if depth + 1u64 > p.opts.max_depth {
+            fail Error.at(bytes, qpos, .MaxDepthExceeded, "max nesting depth exceeded in quote")
+        }
+        let head_sym: str = if b == '\'' {
+            p.pos += 1u64
+            "quote"
+        } else if b == '`' {
+            p.pos += 1u64
+            "quasiquote"
+        } else if p.pos + 1u64 < n && bytes[p.pos + 1u64] == '@' {
+            p.pos += 2u64
+            "unquote-splicing"
+        } else {
+            p.pos += 1u64
+            "unquote"
+        }
+        let inner: SExpr = sexpr_parse_datum(bytes, mut p, depth + 1u64)?
+        let items: Vec<SExpr> = Vec.with_capacity<SExpr>(2u64)
+        items.push(.Symbol(head_sym.clone()))
+        items.push(move inner)
+        return .List(move items)
+    }
+
+    // Atom: number, keyword, special `nil`/`t`, or symbol
+    let start: u64 = p.pos
+    let end: u64 = sexpr_scan_atom_end(bytes, start, p.opts.expand_quotes)
+    if end == start {
+        fail Error.at(bytes, start, .UnexpectedByte, "unexpected byte in S-expression")
+    }
+    p.pos = end
+
+    // Standalone `.` is invalid outside a dotted list separator
+    if end - start == 1u64 && bytes[start] == '.' {
+        fail Error.at(bytes, start, .InvalidDot, "unexpected standalone '.'")
+    }
+
+    // Try numeric parse
+    let num: Option<SExpr> = sexpr_try_parse_decimal(bytes, start, end, p.opts.leading_digit_symbols)?
+    if num is .Some(v) {
+        return v
+    }
+
+    // Prefix `:kw` keyword
+    if p.opts.allow_colon_prefix_kw && bytes[start] == ':' && end - start > 1u64 {
+        let name: str = slice_to_str(bytes, start + 1u64, end)?
+        return .Keyword(move name)
+    }
+    // Postfix `kw:` keyword
+    if p.opts.allow_colon_postfix_kw && bytes[end - 1u64] == ':' && end - start > 1u64 {
+        let name: str = slice_to_str(bytes, start, end - 1u64)?
+        return .Keyword(move name)
+    }
+
+    // Dialect `nil` / `t`
+    if slice_eq_str(bytes, start, end, "nil") {
+        match p.opts.nil_behavior {
+            .EmptyList => return .Null,
+            .SpecialNil => return .Nil,
+            .Symbol => (),
+        }
+    }
+    if slice_eq_str(bytes, start, end, "t") && p.opts.t_behavior is .BoolTrue {
+        return .Bool(true)
+    }
+
+    let sym: str = slice_to_str(bytes, start, end)?
+    .Symbol(move sym)
+}
+
+// --- Public Parser Entry Points ---
+
+/// Parses a single S-Expression datum from UTF-8 `bytes` with custom `opts`, rejecting trailing data.
+pub fn parse_sexpr_bytes_with(bytes: [u8], opts: SExprOptions) -> SExpr fails { Error } {
+    let p: SExprParser = SExprParser { pos: 0u64, opts }
+    let val: SExpr = sexpr_parse_datum(bytes, mut p, 0u64)?
+    sexpr_skip_trivia_and_datum_comments(bytes, mut p, 0u64)?
+    if p.pos != bytes.len() {
+        fail Error.at(bytes, p.pos, .TrailingData, "trailing data after S-expression")
+    }
+    val
+}
+
+/// Parses a single S-Expression datum using `opts` (rejecting trailing data).
+pub fn parse_sexpr_with(input: str, opts: SExprOptions) -> SExpr fails { Error } {
+    let bytes: [u8] = input
+    parse_sexpr_bytes_with(bytes, opts)?
+}
+
+/// Parses a single S-Expression datum using default Scheme R7RS options.
+pub fn parse_sexpr(input: str) -> SExpr fails { Error } {
+    parse_sexpr_with(input, SExprOptions.r7rs())?
+}
+
+/// Parses zero or more top-level S-Expression datums from `input` using `opts`.
+pub fn parse_sexpr_all_with(input: str, opts: SExprOptions) -> Vec<SExpr> fails { Error } {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let p: SExprParser = SExprParser { pos: 0u64, opts }
+    let out: Vec<SExpr> = Vec.new<SExpr>()
+    while true {
+        sexpr_skip_trivia_and_datum_comments(bytes, mut p, 0u64)?
+        if p.pos >= n {
+            break
+        }
+        out.push(sexpr_parse_datum(bytes, mut p, 0u64)?)
+    }
+    out
+}
+
+/// Parses zero or more top-level S-Expression datums using default Scheme R7RS options.
+pub fn parse_sexpr_all(input: str) -> Vec<SExpr> fails { Error } {
+    parse_sexpr_all_with(input, SExprOptions.r7rs())?
+}
+
+// --- Compact & Pretty Printers (direct to `std.text.Builder`) ---
+
+priv fn sexpr_symbol_needs_pipes(s: str, opts: SExprPrintOptions) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return true
+    }
+    if s == "." {
+        return true
+    }
+    let b0: u8 = s.byte(0u64)
+    if b0 == '#' || b0 == '\'' || b0 == '`' || b0 == ',' {
+        return true
+    }
+    if b0 == '?' && opts.char_dialect is .Elisp {
+        return true
+    }
+    if b0 == ':' && opts.keyword_style is .ColonPrefix && n > 1u64 {
+        return true
+    }
+    if s.byte(n - 1u64) == ':' && opts.keyword_style is .ColonPostfix && n > 1u64 {
+        return true
+    }
+    if opts.nil_as_symbol && s == "nil" {
+        return true
+    }
+    if opts.bool_as_symbol && (s == "t" || s == "nil") {
+        return true
+    }
+    // Check if it looks like a number (digit start or +/- followed by digit/.)
+    let starts_digit: bool = b0 >= '0' && b0 <= '9'
+    let signed_digit: bool = (b0 == '+' || b0 == '-') && n > 1u64
+        && ((s.byte(1u64) >= '0' && s.byte(1u64) <= '9') || s.byte(1u64) == '.')
+    let dot_digit: bool = b0 == '.' && n > 1u64 && s.byte(1u64) >= '0' && s.byte(1u64) <= '9'
+    if starts_digit || signed_digit || dot_digit {
+        return true
+    }
+    let bytes: [u8] = s
+    if slice_eq_ascii_lower(bytes, 0u64, n, "+inf.0")
+        || slice_eq_ascii_lower(bytes, 0u64, n, "-inf.0")
+        || slice_eq_ascii_lower(bytes, 0u64, n, "+nan.0")
+        || slice_eq_ascii_lower(bytes, 0u64, n, "-nan.0") {
+        return true
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if (SEXPR_LUT[b.to_u64()] & SX_SYM_SIMPLE) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sexpr_write_symbol(s: str, opts: SExprPrintOptions, mut out: std.text.Builder) {
+    if !sexpr_symbol_needs_pipes(s, opts) {
+        out.push_str(s)
+        return ()
+    }
+    out.push_byte('|')
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '|' {
+            out.push_str("\\|")
+            i += 1u64
+        } else if b == '\\' {
+            out.push_str("\\\\")
+            i += 1u64
+        } else if b == '\n' {
+            out.push_str("\\n")
+            i += 1u64
+        } else if b == '\r' {
+            out.push_str("\\r")
+            i += 1u64
+        } else if b == '\t' {
+            out.push_str("\\t")
+            i += 1u64
+        } else if b == 0x07u8 {
+            out.push_str("\\a")
+            i += 1u64
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_str("\\x")
+            out.push_hex(b.to_u64(), 0u64, .Lower)
+            out.push_byte(';')
+            i += 1u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let dec: std.text.Decoded = std.text.decode_char(s, i)
+            out.push_char(dec.c)
+            i += dec.len
+        }
+    }
+    out.push_byte('|')
+}
+
+priv fn sexpr_write_string(s: str, opts: SExprPrintOptions, mut out: std.text.Builder) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let chunk_start: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        let needs_esc: bool = b == '"' || b == '\\' || b < 0x20u8 || b == 0x7Fu8
+        if !needs_esc {
+            i += 1u64
+            continue
+        }
+        if i > chunk_start {
+            out.push_str_range(s, chunk_start, i - chunk_start)
+        }
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x07u8 {
+            out.push_str("\\a")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else {
+            match opts.string_dialect {
+                .R7RS => {
+                    out.push_str("\\x")
+                    out.push_hex(b.to_u64(), 0u64, .Lower)
+                    out.push_byte(';')
+                },
+                .Elisp => {
+                    out.push_str("\\u")
+                    out.push_hex(b.to_u64(), 4u64, .Upper)
+                },
+            }
+        }
+        i += 1u64
+        chunk_start = i
+    }
+    if n > chunk_start {
+        out.push_str_range(s, chunk_start, n - chunk_start)
+    }
+    out.push_byte('"')
+}
+
+priv fn sexpr_write_char(cp: u32, opts: SExprPrintOptions, mut out: std.text.Builder) {
+    match opts.char_dialect {
+        .R7RS => {
+            out.push_str("#\\")
+            if cp == 0x00u32 { out.push_str("nul") }
+            else if cp == 0x07u32 { out.push_str("alarm") }
+            else if cp == 0x08u32 { out.push_str("backspace") }
+            else if cp == 0x09u32 { out.push_str("tab") }
+            else if cp == 0x0Au32 { out.push_str("newline") }
+            else if cp == 0x0Bu32 { out.push_str("vtab") }
+            else if cp == 0x0Cu32 { out.push_str("page") }
+            else if cp == 0x0Du32 { out.push_str("return") }
+            else if cp == 0x1Bu32 { out.push_str("esc") }
+            else if cp == 0x20u32 { out.push_str("space") }
+            else if cp == 0x7Fu32 { out.push_str("delete") }
+            else if cp >= 0x21u32 && cp <= 0x7Eu32 {
+                out.push_byte(cp.to_u8())
+            } else {
+                out.push_byte('x')
+                out.push_hex(cp.to_u64(), 0u64, .Lower)
+            }
+        },
+        .Elisp => {
+            out.push_byte('?')
+            if cp == 0x5Cu32 {
+                out.push_str("\\\\")
+            } else if cp == 0x20u32 {
+                out.push_str("\\s")
+            } else if cp >= 0x21u32 && cp <= 0x7Eu32 && cp != '(' && cp != ')' && cp != '[' && cp != ']' && cp != '"' && cp != ';' {
+                out.push_byte(cp.to_u8())
+            } else {
+                out.push_str("\\x")
+                out.push_hex(cp.to_u64(), 0u64, .Lower)
+            }
+        },
+    }
+}
+
+priv fn sexpr_write_bytes(data: [u8], opts: SExprPrintOptions, mut out: std.text.Builder) {
+    if opts.bytes_elisp {
+        out.push_byte('"')
+        for i in 0u64..data.len() {
+            let b: u8 = data[i]
+            out.push_byte('\\')
+            out.push_byte('0' + ((b >> 6u8) & 7u8))
+            out.push_byte('0' + ((b >> 3u8) & 7u8))
+            out.push_byte('0' + (b & 7u8))
+        }
+        out.push_byte('"')
+        return ()
+    }
+    if opts.bytes_r6rs {
+        out.push_str("#vu8(")
+    } else {
+        out.push_str("#u8(")
+    }
+    let n: u64 = data.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        out.push_u64(data[i].to_u64())
+    }
+    out.push_byte(')')
+}
+
+priv fn sexpr_write_float(x: f64, mut out: std.text.Builder) {
+    if is_f64_nan(x) {
+        if (x.to_bits() >> 63u64) != 0u64 {
+            out.push_str("-nan.0")
+        } else {
+            out.push_str("+nan.0")
+        }
+    } else if is_f64_inf(x) {
+        if (x.to_bits() >> 63u64) != 0u64 {
+            out.push_str("-inf.0")
+        } else {
+            out.push_str("+inf.0")
+        }
+    } else {
+        push_f64_decimal(mut out, x)
+    }
+}
+
+/// Appends compact S-Expression text for `val` directly into `out`.
+pub fn write_sexpr_into(val: SExpr, opts: SExprPrintOptions, mut out: std.text.Builder) {
+    match val {
+        .Nil => {
+            if opts.nil_as_symbol { out.push_str("nil") } else { out.push_str("#nil") }
+        },
+        .Null => out.push_str("()"),
+        .Bool(v) => {
+            if opts.bool_as_symbol {
+                out.push_str(if v { "t" } else { "nil" })
+            } else {
+                out.push_str(if v { "#t" } else { "#f" })
+            }
+        },
+        .Int(v) => out.push_i64(v),
+        .UInt(v) => out.push_u64(v),
+        .Float(v) => sexpr_write_float(v, mut out),
+        .Char(cp) => sexpr_write_char(cp, opts, mut out),
+        .String(s) => sexpr_write_string(s, opts, mut out),
+        .Symbol(s) => sexpr_write_symbol(s, opts, mut out),
+        .Keyword(k) => {
+            match opts.keyword_style {
+                .Octothorpe => {
+                    out.push_str("#:")
+                    out.push_str(k)
+                },
+                .ColonPrefix => {
+                    out.push_byte(':')
+                    out.push_str(k)
+                },
+                .ColonPostfix => {
+                    out.push_str(k)
+                    out.push_byte(':')
+                },
+            }
+        },
+        .Bytes(bs) => sexpr_write_bytes(bs.view_of(), opts, mut out),
+        .List(items) => {
+            out.push_byte('(')
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(' ')
+                }
+                write_sexpr_into(items[i], opts, mut out)
+            }
+            out.push_byte(')')
+        },
+        .DottedList(head, tail) => {
+            out.push_byte('(')
+            let n: u64 = head.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(' ')
+                }
+                write_sexpr_into(head[i], opts, mut out)
+            }
+            out.push_str(" . ")
+            write_sexpr_into(tail, opts, mut out)
+            out.push_byte(')')
+        },
+        .Vector(items) => {
+            if opts.vector_brackets {
+                out.push_byte('[')
+            } else {
+                out.push_str("#(")
+            }
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(' ')
+                }
+                write_sexpr_into(items[i], opts, mut out)
+            }
+            out.push_byte(if opts.vector_brackets { ']' } else { ')' })
+        },
+    }
+}
+
+/// Formats `val` as compact S-Expression text using custom `opts`.
+pub fn to_sexpr_string_with(val: SExpr, opts: SExprPrintOptions) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    write_sexpr_into(val, opts, mut b)
+    b.finish()
+}
+
+/// Formats `val` as compact Scheme R7RS S-Expression text.
+pub fn to_sexpr_string(val: SExpr) -> str {
+    to_sexpr_string_with(val, SExprPrintOptions.r7rs())
+}
+
+priv fn sexpr_is_compound(val: SExpr) -> bool {
+    match val {
+        .List(xs) => !xs.is_empty(),
+        .DottedList(_, _) => true,
+        .Vector(xs) => !xs.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn sexpr_has_nested_compound(items: [SExpr]) -> bool {
+    for i in 0u64..items.len() {
+        if sexpr_is_compound(items[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_sexpr_pretty_into(
+    val: SExpr,
+    opts: SExprPrintOptions,
+    indent_step: u64,
+    level: u64,
+    mut out: std.text.Builder,
+) {
+    match val {
+        .List(items) => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                out.push_str("()")
+                return ()
+            }
+            if n <= 4u64 && !sexpr_has_nested_compound(items.view_of()) {
+                write_sexpr_into(val, opts, mut out)
+                return ()
+            }
+            out.push_byte('(')
+            let child_col: u64 = (level + 1u64) * indent_step
+            if !sexpr_is_compound(items[0u64]) {
+                write_sexpr_into(items[0u64], opts, mut out)
+                for i in 1u64..n {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                    write_sexpr_pretty_into(items[i], opts, indent_step, level + 1u64, mut out)
+                }
+            } else {
+                for i in 0u64..n {
+                    if i > 0u64 {
+                        out.push_byte('\n')
+                        push_spaces(mut out, child_col)
+                    }
+                    write_sexpr_pretty_into(items[i], opts, indent_step, level + 1u64, mut out)
+                }
+            }
+            out.push_byte(')')
+        },
+        .DottedList(head, tail) => {
+            if head.len() <= 3u64 && !sexpr_has_nested_compound(head.view_of()) && !sexpr_is_compound(tail) {
+                write_sexpr_into(val, opts, mut out)
+                return ()
+            }
+            out.push_byte('(')
+            let child_col: u64 = (level + 1u64) * indent_step
+            for i in 0u64..head.len() {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                }
+                write_sexpr_pretty_into(head[i], opts, indent_step, level + 1u64, mut out)
+            }
+            out.push_byte('\n')
+            push_spaces(mut out, child_col)
+            out.push_str(". ")
+            write_sexpr_pretty_into(tail, opts, indent_step, level + 1u64, mut out)
+            out.push_byte(')')
+        },
+        .Vector(items) => {
+            let n: u64 = items.len()
+            if n <= 4u64 && !sexpr_has_nested_compound(items.view_of()) {
+                write_sexpr_into(val, opts, mut out)
+                return ()
+            }
+            out.push_str(if opts.vector_brackets { "[" } else { "#(" })
+            let child_col: u64 = (level + 1u64) * indent_step
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte('\n')
+                    push_spaces(mut out, child_col)
+                }
+                write_sexpr_pretty_into(items[i], opts, indent_step, level + 1u64, mut out)
+            }
+            out.push_byte(if opts.vector_brackets { ']' } else { ')' })
+        },
+        _ => write_sexpr_into(val, opts, mut out),
+    }
+}
+
+/// Formats `val` as indented pretty S-Expression text using custom `opts` and `indent` width.
+pub fn to_sexpr_pretty_with(val: SExpr, opts: SExprPrintOptions, indent: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    write_sexpr_pretty_into(val, opts, indent, 0u64, mut b)
+    b.finish()
+}
+
+/// Formats `val` as indented pretty Scheme R7RS S-Expression text (2-space indent).
+pub fn to_sexpr_pretty(val: SExpr) -> str {
+    to_sexpr_pretty_with(val, SExprPrintOptions.r7rs(), 2u64)
+}
