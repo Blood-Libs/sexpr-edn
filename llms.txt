@@ -24,3 +24,6 @@
 - `error.blood` (179 LOC, 0 pub fn, 4 pub types)
 - `lut.blood` (404 LOC, 25 pub fn, 17 pub types)
 - `sexpr.blood` (1920 LOC, 10 pub fn, 9 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
