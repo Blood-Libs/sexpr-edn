@@ -1,0 +1,26 @@
+# sexpr-edn (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) S-expressions (R7RS/Lisp/Rivest csexp) and Clojure EDN (keywords, sets, tagged literals, discard) parser, AST, and printer
+
+- Version: v0.1.0
+- Package name: sexpr_edn
+- Install: `blood pkg add github:Blood-Libs/sexpr-edn@v0.1.0 --name sexpr_edn`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/sexpr-edn
+- Docs: https://blood-libs.github.io/sexpr-edn/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.323 ms vs Rust 0.675 ms (2.09x Rust/Blood)
+- WASM32: Blood 0.566 ms vs Rust 0.920 ms
+- Native ELF: Blood 282.1 KiB vs Rust 484.6 KiB (-42%)
+- Peak RSS: Blood 1640 KiB vs Rust 2032 KiB (-19%)
+
+## Modules (5 source files, 6028 LOC, 68 pub fn)
+- `csexp.blood` (904 LOC, 15 pub fn, 1 pub types)
+- `edn.blood` (1477 LOC, 18 pub fn, 3 pub types)
+- `error.blood` (179 LOC, 0 pub fn, 4 pub types)
+- `lut.blood` (404 LOC, 25 pub fn, 17 pub types)
+- `sexpr.blood` (1920 LOC, 10 pub fn, 9 pub types)
